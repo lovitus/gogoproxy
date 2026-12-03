@@ -303,8 +303,10 @@ func (s *Service) forwardQuery(ctx context.Context, query []byte) ([]byte, error
 	}
 	key, cacheable := dnsQueryKey(&request, len(query))
 	if cacheable {
-		if entry, ok := s.cache.Get(key); ok && time.Now().Before(entry.expires) {
-			return entry.forID(header.ID), nil
+		if entry, ok := s.cache.Get(key); ok {
+			if packet := entry.forID(header.ID); packet != nil {
+				return packet, nil
+			}
 		}
 	}
 	resolvers := s.forwardServers(name)
@@ -313,7 +315,15 @@ func (s *Service) forwardQuery(ctx context.Context, query []byte) ([]byte, error
 		resolvers = []string{s.cfg.DefaultMode}
 	}
 	response, err := s.queryForwardResolvers(ctx, query, name, qtype, resolvers)
-	if errors.Is(err, errEmptyProxyAnswers) {
+	if matchedRule && errors.Is(err, errEmptyProxyAnswers) {
+		if _, exact := s.forwards.values[dnsRuleKey{name: dnsRuleName(name, false)}]; exact {
+			// v15.2 falls through an empty exact rule to the default route once.
+			// Authentication and exchange failures must not enter this fallback.
+			response, err = s.queryForwardResolvers(ctx, query, name, qtype, []string{s.cfg.DefaultMode})
+			matchedRule = false
+		}
+	}
+	if errors.Is(err, errEmptyProxyAnswers) || errors.Is(err, errUnansweredProxyDNS) {
 		if matchedRule {
 			return nil, nil
 		}
@@ -328,9 +338,8 @@ func (s *Service) forwardQuery(ctx context.Context, query []byte) ([]byte, error
 		return newDNSReply(header, &question, mdns.RcodeServerFailure).Pack()
 	}
 	if err == nil && cacheable {
-		if entry, ok := newCachedReply(response, s.cfg.CacheTTL); ok {
-			entry.pending.Store(s.cfg.CacheFile != "")
-			s.cache.Add(key, entry)
+		if msg, ok := cacheableResponse(response); ok {
+			s.cache.Add(key, newCachedReply(msg, response, s.cfg.CacheTTL))
 		}
 	}
 	return response, err
@@ -418,8 +427,9 @@ func (s *Service) queryProxyFastest(ctx context.Context, query []byte, dnsServer
 type dnsReplyPolicy uint8
 
 var (
-	errEmptyProxyAnswers = errors.New("no DNS proxy answer before collection timeout")
-	errProxyDNSExchange  = errors.New("DNS proxy exchange failed")
+	errEmptyProxyAnswers  = errors.New("no DNS proxy answer before collection timeout")
+	errUnansweredProxyDNS = errors.New("DNS proxy collection ended with unanswered exchanges")
+	errProxyDNSExchange   = errors.New("DNS proxy exchange failed")
 )
 
 const (
@@ -461,7 +471,7 @@ func (s *Service) firstDNSAnswer(ctx context.Context, count int, policy dnsReply
 	}
 	var lastErr error
 	var failureReply []byte
-	var empty int
+	var empty, unanswered int
 	for remaining := count; remaining > 0 || policy == requireAnswerSection; {
 		select {
 		case <-ctx.Done():
@@ -471,11 +481,18 @@ func (s *Service) firstDNSAnswer(ctx context.Context, count int, policy dnsReply
 				if lastErr != nil {
 					return nil, errors.Join(errProxyDNSExchange, lastErr)
 				}
+				if empty != count {
+					return nil, errUnansweredProxyDNS
+				}
 				return nil, errEmptyProxyAnswers
 			}
 			remaining--
 			if errors.Is(r.err, errEmptyProxyAnswers) {
 				empty++
+				continue
+			}
+			if errors.Is(r.err, errUnansweredProxyDNS) {
+				unanswered++
 				continue
 			}
 			var msg mdns.Msg
@@ -503,10 +520,13 @@ func (s *Service) firstDNSAnswer(ctx context.Context, count int, policy dnsReply
 	if failureReply != nil {
 		return failureReply, nil
 	}
-	if empty != 0 && empty == count {
+	if empty+unanswered != 0 && empty+unanswered == count {
+		if unanswered != 0 {
+			return nil, errUnansweredProxyDNS
+		}
 		return nil, errEmptyProxyAnswers
 	}
-	if empty != 0 && lastErr != nil {
+	if empty+unanswered != 0 && lastErr != nil {
 		return nil, errors.Join(errProxyDNSExchange, lastErr)
 	}
 	if lastErr == nil {
