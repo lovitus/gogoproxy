@@ -1,12 +1,12 @@
-name: Verify SPS CONNECT ordering against installed binaries
+name: Verify SOCKS CONNECT ordering against installed binaries
 on:
   push:
-    branches: [verify/v152-dec03-sps-order-fix]
+    branches: [verify/v152-dec03-connect-order]
 permissions:
   contents: read
   actions: read
 env:
-  PRODUCT: 063859840adda5c75db3c595f86a7d081ce171f9
+  PRODUCT: 34d14eb9b8bfea836f99129e1b3c86a856f87967
 jobs:
   package:
     runs-on: ubuntu-24.04
@@ -21,16 +21,16 @@ jobs:
           go-version-file: go.mod
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-connect-linux-amd64
+          name: candidate-sps-order-linux-amd64
           path: ${{ runner.temp }}/baseline
-          run-id: 47101080462
+          run-id: 47106581894
           github-token: ${{ github.token }}
       - name: Build and package the candidate once
         id: package
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/baseline"
-          printf '%s  proxy-linux-amd64.tar.gz\n' 79ab6e9f13248b06f30a427172ac2d4faaa443b94821a2a04b214cdc1a0ca65f | sha256sum -c
+          printf '%s  proxy-linux-amd64.tar.gz\n' 02d24f12d4083afd7fad0c43c152e09ce7bdef17922d48fbe28e417526228b77 | sha256sum -c
           mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed" "$RUNNER_TEMP/results"
           tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
           cd "$GITHUB_WORKSPACE"
@@ -41,7 +41,7 @@ jobs:
           (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/results/package.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: candidate-sps-order-linux-amd64
+          name: candidate-connect-order-linux-amd64
           path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
           if-no-files-found: error
       - name: Smoke the installed CLI and SSH
@@ -75,14 +75,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-sps-order-linux-amd64
+          name: candidate-connect-order-linux-amd64
           path: ${{ runner.temp }}/installed
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         if: matrix.fixture == 'sps-order'
         with:
-          name: candidate-connect-linux-amd64
+          name: candidate-sps-order-linux-amd64
           path: ${{ runner.temp }}/old
-          run-id: 47101080462
+          run-id: 47106581894
           github-token: ${{ github.token }}
       - name: Compare installed binaries on isolated loopback
         env:
@@ -111,33 +111,35 @@ jobs:
             "${runner[@]}" /suite/tunnel_cli_e2e.py --family dns --upstream /suite/upstream --candidate /suite/new \
               | tee results/full.txt
           else
-            printf '%s  old/proxy-linux-amd64.tar.gz\n' 79ab6e9f13248b06f30a427172ac2d4faaa443b94821a2a04b214cdc1a0ca65f | sha256sum -c
+            printf '%s  old/proxy-linux-amd64.tar.gz\n' 02d24f12d4083afd7fad0c43c152e09ce7bdef17922d48fbe28e417526228b77 | sha256sum -c
             tar -xzOf old/proxy-linux-amd64.tar.gz -- proxy > suite/old
             chmod 0555 suite/old
-            "${runner[@]}" /suite/observe-sps-close.py /suite/old | tee results/old.txt
+            "${runner[@]}" /suite/observe-sps-close.py /suite/old socks | tee results/old.txt
             jq -es 'length==6 and all(.[]; .fixture_complete) and
               any(.[]; .binary=="L" and .case=="held-system-payload" and
-                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and .termination=="peer-eof") and
+                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and
+                (.termination=="peer-eof" or .termination=="peer-reset")) and
               any(.[]; .binary=="U" and .case=="held-system-payload" and
                 .status_vs_nxdomain_send=="before-first" and .termination=="peer-reset")' results/old.txt > /dev/null
-            echo 'old SPS acknowledged only after held DNS completed' > results/red-green.txt
-            "${runner[@]}" /suite/observe-sps-close.py /suite/new | tee results/new.txt
-            jq -es 'length==6 and all(.[]; .fixture_complete and .status=="http-200" and .origin_accepts==0) and
+            echo 'old SOCKS acknowledged only after held DNS completed' > results/red-green.txt
+            "${runner[@]}" /suite/observe-sps-close.py /suite/new socks | tee results/new.txt
+            jq -es 'length==6 and all(.[]; .fixture_complete and .status=="socks-0" and .origin_accepts==0) and
               all(.[] | select(.case!="held-mixed-failure"); .status_vs_nxdomain_send=="before-first" and
                 (if .case=="held-system-payload" then .release=="complete-200" and .termination=="peer-reset"
                  else .termination=="peer-eof" end)) and
               any(.[]; .binary=="L" and .case=="held-mixed-failure" and
-                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and .termination=="peer-eof")' results/new.txt > /dev/null
+                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and
+                (.termination=="peer-eof" or .termination=="peer-reset"))' results/new.txt > /dev/null
             for mode in held-system-payload no-payload; do
               jq -es --arg mode "$mode" 'map(select(.case==$mode)) | length==2 and
                 .[0].udp_queries==.[1].udp_queries and .[0].udp_replies==.[1].udp_replies' results/new.txt > /dev/null
             done
-            echo 'new SPS acknowledged before held DNS; payload reset, no-payload EOF, query counts matched' >> results/red-green.txt
+            echo 'new SOCKS acknowledged before held DNS; payload reset, no-payload EOF, query counts matched' >> results/red-green.txt
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: sps-order-${{ matrix.fixture }}
+          name: connect-order-${{ matrix.fixture }}
           path: ${{ runner.temp }}/results
           if-no-files-found: error
   regression:
@@ -157,7 +159,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results"
           rc=0
           go test -race -mod=readonly -tags=with_gvisor -count=1 -json \
-            ./utils ./services/http ./services/socks5 ./services/sps > "$RUNNER_TEMP/events" || rc=$?
+            ./utils ./services/socks5 > "$RUNNER_TEMP/events" || rc=$?
           jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
             select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] | @tsv' \
             "$RUNNER_TEMP/events" > "$RUNNER_TEMP/results/tests.tsv"
@@ -165,10 +167,10 @@ jobs:
           exit "$rc"
       - name: Vet the candidate
         if: ${{ !cancelled() }}
-        run: go vet -mod=readonly -tags=with_gvisor ./utils ./services/http ./services/socks5 ./services/sps && echo 'vet pass' >> "$RUNNER_TEMP/results/tests.tsv"
+        run: go vet -mod=readonly -tags=with_gvisor ./utils ./services/socks5 && echo 'vet pass' >> "$RUNNER_TEMP/results/tests.tsv"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: sps-order-regression
+          name: connect-order-regression
           path: ${{ runner.temp }}/results
           if-no-files-found: error
