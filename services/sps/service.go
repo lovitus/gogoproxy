@@ -665,11 +665,35 @@ func (s *Service) serveHTTPRequest(ctx context.Context, conn, relayConn net.Conn
 	// needs a tunnel so the origin can still receive the original Host.
 	forwardHTTP := target == host && utils.CanForwardHTTPProxyRequest(req)
 
-	upstream, err := s.dialRequest(ctx, conn, target, policy, client, nil, forwardHTTP)
+	acknowledged := false
+	var beforeAliasFallback func() error
+	if probe, ok := conn.(*peekConn); ok && req.ProtoMajor == 1 && req.Method == http.MethodConnect && target == host {
+		if _, plainTCP := probe.Conn.(*net.TCPConn); plainTCP {
+			beforeAliasFallback = func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := conn.SetWriteDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+					return err
+				}
+				// v15.2 acknowledges the alias before the system DNS fallback.
+				// Never append another status after even a partial reply.
+				acknowledged = true
+				return utils.WriteProxyStatus(conn, http.StatusOK)
+			}
+		}
+	}
+	upstream, err := s.dialRequest(ctx, conn, target, policy, client, nil, forwardHTTP, beforeAliasFallback)
 	if err != nil {
+		if acknowledged {
+			utils.Warn("sps connect %s: %v", target, err)
+			return
+		}
 		status := http.StatusBadGateway
 		if errors.Is(err, errMalformedClientAuth) {
 			status = http.StatusProxyAuthRequired
+		} else if beforeAliasFallback != nil && ctx.Err() == nil && errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+			status = http.StatusOK
 		}
 		_ = utils.WriteProxyStatus(conn, status)
 		return
@@ -679,7 +703,7 @@ func (s *Service) serveHTTPRequest(ctx context.Context, conn, relayConn net.Conn
 		release := auth.TrackEstablishedTCP(user, conn.RemoteAddr().String(), policy, s.userLimit, s.ipLimit)
 		defer release()
 	}
-	if req.Method == http.MethodConnect {
+	if req.Method == http.MethodConnect && !acknowledged {
 		if err := utils.WriteProxyStatus(conn, http.StatusOK); err != nil {
 			return
 		}
@@ -845,7 +869,7 @@ func (s *Service) handleSOCKS5(ctx context.Context, conn net.Conn) {
 	target = s.rewriter.Rewrite(target)
 
 	var bound net.Addr
-	upstream, err := s.dialRequest(ctx, conn, target, policy, client, &bound, false)
+	upstream, err := s.dialRequest(ctx, conn, target, policy, client, &bound, false, nil)
 	if err != nil {
 		_ = utils.WriteFull(conn, []byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
@@ -1105,7 +1129,7 @@ func (s *Service) handleSS(ctx context.Context, conn net.Conn) {
 	defer s.connLimit.Release()
 	ctx, unregisterControl := s.control.RegisterContext(ctx, conn, "")
 	defer unregisterControl()
-	upstream, err := s.dialRequest(ctx, conn, target, policy, proxyCredentials{}, nil, false)
+	upstream, err := s.dialRequest(ctx, conn, target, policy, proxyCredentials{}, nil, false, nil)
 	if err != nil {
 		utils.Warn("sps ss dial %s: %v", target, err)
 		return
@@ -1167,7 +1191,7 @@ func (s *Service) forwardTransparent(ctx context.Context, conn net.Conn, target,
 	defer s.connLimit.Release()
 	ctx, unregisterControl := s.control.RegisterContext(ctx, conn, "")
 	defer unregisterControl()
-	upstream, err := s.dialRequest(ctx, conn, destination, policy, proxyCredentials{}, nil, false)
+	upstream, err := s.dialRequest(ctx, conn, destination, policy, proxyCredentials{}, nil, false, nil)
 	if err != nil {
 		utils.Warn("sps transparent dial %s: %v", destination, err)
 		return
@@ -1573,13 +1597,13 @@ func (s *Service) effectiveLocalIP(listenerAddr, peerAddr string, policy auth.Re
 	return selector.SelectForPeer(listenerAddr, peerAddr)
 }
 
-func (s *Service) dialRequest(ctx context.Context, conn net.Conn, target string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool) (net.Conn, error) {
+func (s *Service) dialRequest(ctx context.Context, conn net.Conn, target string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool, beforeAliasFallback func() error) (net.Conn, error) {
 	return utils.DialForProxyReply(conn, s.cfg.Timeout, func() (net.Conn, error) {
-		return s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, client, bound, forwardHTTP)
+		return s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, client, bound, forwardHTTP, beforeAliasFallback)
 	})
 }
 
-func (s *Service) dialUpstream(ctx context.Context, target, clientAddr, listenerAddr string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool) (net.Conn, error) {
+func (s *Service) dialUpstream(ctx context.Context, target, clientAddr, listenerAddr string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool, beforeAliasFallback func() error) (net.Conn, error) {
 	if len(s.cfg.LocalBindIPs) != 0 && s.loopGuard.Matches(ctx, listenerAddr, target) {
 		return nil, fmt.Errorf("refusing proxy loop to %s", target)
 	}
@@ -1603,7 +1627,7 @@ func (s *Service) dialUpstream(ctx context.Context, target, clientAddr, listener
 		if err != nil {
 			return nil, err
 		}
-		return s.loopGuard.DialDirectTCP(ctx, s.resolver, listenerAddr, target, source, s.cfg.Timeout)
+		return s.loopGuard.DialDirectTCPWithAliasCallback(ctx, s.resolver, listenerAddr, target, source, s.cfg.Timeout, beforeAliasFallback)
 	}
 	upAddr, up, err := s.balancer.SelectParent(policy.Upstream, clientAddr, target)
 	if err != nil {

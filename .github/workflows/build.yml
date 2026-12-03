@@ -109,6 +109,7 @@ jobs:
           for notice in NOTICE LICENSE internal/cmsg/LICENSE internal/lib/LICENSE; do
             install -Dm644 "third_party/kcp-go/$notice" "$RUNNER_TEMP/package/licenses/kcp-go/$notice"
           done
+          install -m 0644 README.md UNSUPPORTED.md readme-original-project-cn.md "$RUNNER_TEMP/package/"
           (cd "$RUNNER_TEMP/package" && tar -czf "$GITHUB_WORKSPACE/dist/${name}.tar.gz" -- *)
       - name: Exercise the installed Linux CLI
         if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}

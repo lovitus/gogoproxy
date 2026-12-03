@@ -23,7 +23,15 @@ const (
 	dnsQueryTimeout    = 3 * time.Second
 )
 
-var errDNSNoRecords = errors.New("no address records")
+var (
+	errDNSNoRecords     = errors.New("no address records")
+	errDNSAliasOnly     = fmt.Errorf("CNAME chain without an address: %w", errDNSNoRecords)
+	errDNSCompleteAlias = errors.New("both DNS families answered without an address, including CNAME")
+
+	// ErrUnresolvedDNSAlias identifies a configured alias with no address
+	// whose original name was also missing on the system dial.
+	ErrUnresolvedDNSAlias = errors.New("DNS alias unresolved by configured and system resolvers")
+)
 
 type DNSResolver struct {
 	servers       []string
@@ -129,6 +137,9 @@ func (r *DNSResolver) resolve(ctx context.Context, host string, timeout time.Dur
 	}
 	if len(ips) == 0 {
 		err = fmt.Errorf("resolve %s: %w", host, errors.Join(causes[:]...))
+		if errors.Is(err, errDNSAliasOnly) && errors.Is(causes[0], errDNSNoRecords) && errors.Is(causes[1], errDNSNoRecords) {
+			err = errors.Join(err, errDNSCompleteAlias)
+		}
 		// Only a matching NOERROR can renew the expired entry this lookup saw.
 		// A cold or evicted name has no positive history to renew.
 		if !known || !current.expire.Equal(previous.expire) || !errors.Is(err, errDNSNoRecords) {
@@ -148,6 +159,13 @@ func (r *DNSResolver) ResolveAddr(ctx context.Context, addr string) (string, err
 // DialDirectTCP uses custom DNS for a proxy's final destination. If that
 // lookup supplies no usable address, v15.2 dials the original authority.
 func (r *DNSResolver) DialDirectTCP(ctx context.Context, target, localIP string, timeout time.Duration) (net.Conn, error) {
+	return r.DialDirectTCPWithAliasCallback(ctx, target, localIP, timeout, nil)
+}
+
+// DialDirectTCPWithAliasCallback invokes beforeAliasFallback before the system
+// dial only when both DNS families answered without addresses and at least
+// one supplied a CNAME. A callback error prevents that dial.
+func (r *DNSResolver) DialDirectTCPWithAliasCallback(ctx context.Context, target, localIP string, timeout time.Duration, beforeAliasFallback func() error) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -171,8 +189,17 @@ func (r *DNSResolver) DialDirectTCP(ctx context.Context, target, localIP string,
 	if _, err := normalizeDNSName(host); err != nil {
 		return nil, lookupErr
 	}
+	if beforeAliasFallback != nil && errors.Is(lookupErr, errDNSCompleteAlias) {
+		if err := beforeAliasFallback(); err != nil {
+			return nil, err
+		}
+	}
 	conn, err := DialTCPFrom(ctx, target, localIP, timeout)
 	if err != nil {
+		var dnsErr *net.DNSError
+		if errors.Is(lookupErr, errDNSAliasOnly) && errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return nil, errors.Join(ErrUnresolvedDNSAlias, lookupErr, err)
+		}
 		return nil, errors.Join(lookupErr, err)
 	}
 	return conn, nil
@@ -308,10 +335,11 @@ func queryDNSAddresses(ctx context.Context, host string, typ uint16, server, int
 	if msg.Truncated || msg.Rcode != dns.RcodeSuccess {
 		return nil, fmt.Errorf("%s at %s: rcode=%d, truncated=%t", dns.Type(typ), server, msg.Rcode, msg.Truncated)
 	}
-	if ips := dnsAnswerIPs(&msg, request.Question[0]); len(ips) != 0 {
-		return ips, nil
+	ips, err := dnsAnswerIPs(&msg, request.Question[0])
+	if err != nil {
+		return nil, fmt.Errorf("%s at %s: %w", dns.Type(typ), server, err)
 	}
-	return nil, fmt.Errorf("%s at %s: %w", dns.Type(typ), server, errDNSNoRecords)
+	return ips, nil
 }
 
 func normalizeDNSName(host string) (string, error) {
@@ -366,7 +394,7 @@ func normalizeDNSServer(server string) (string, bool) {
 	return net.JoinHostPort(host, "53"), true
 }
 
-func dnsAnswerIPs(msg *dns.Msg, q dns.Question) []net.IP {
+func dnsAnswerIPs(msg *dns.Msg, q dns.Question) ([]net.IP, error) {
 	name := strings.ToLower(q.Name)
 	aliases := make(map[string]string)
 	for _, rr := range msg.Answer {
@@ -376,7 +404,7 @@ func dnsAnswerIPs(msg *dns.Msg, q dns.Question) []net.IP {
 	}
 	for hops := 0; aliases[name] != ""; hops++ {
 		if hops >= len(aliases) {
-			return nil
+			return nil, errDNSNoRecords
 		}
 		name = aliases[name]
 	}
@@ -397,5 +425,11 @@ func dnsAnswerIPs(msg *dns.Msg, q dns.Question) []net.IP {
 			}
 		}
 	}
-	return ips
+	if len(ips) != 0 {
+		return ips, nil
+	}
+	if !strings.EqualFold(name, q.Name) {
+		return nil, errDNSAliasOnly
+	}
+	return nil, errDNSNoRecords
 }

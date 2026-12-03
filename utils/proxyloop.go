@@ -109,7 +109,13 @@ func (g *ProxyLoopGuard) Matches(ctx context.Context, listener, target string) b
 // Check the connected peer as well as the request name. A system fallback
 // or a DNS change can select a different address after the initial check.
 func (g *ProxyLoopGuard) DialDirectTCP(ctx context.Context, resolver *DNSResolver, listener, target, localIP string, timeout time.Duration) (net.Conn, error) {
-	c, err := resolver.DialDirectTCP(ctx, target, localIP, timeout)
+	return g.DialDirectTCPWithAliasCallback(ctx, resolver, listener, target, localIP, timeout, nil)
+}
+
+// DialDirectTCPWithAliasCallback retains the connected-peer loop check after
+// the resolver has invoked the caller's optional alias-fallback notification.
+func (g *ProxyLoopGuard) DialDirectTCPWithAliasCallback(ctx context.Context, resolver *DNSResolver, listener, target, localIP string, timeout time.Duration, beforeAliasFallback func() error) (net.Conn, error) {
+	c, err := resolver.DialDirectTCPWithAliasCallback(ctx, target, localIP, timeout, beforeAliasFallback)
 	if err != nil {
 		return nil, err
 	}
