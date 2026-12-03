@@ -1,0 +1,53 @@
+name: Observe v15.2 single-target P2P negotiation
+on:
+  push:
+    branches: [verify/v152-dec03-p2p]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  direct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-proxy-linux-amd64
+          path: ${{ runner.temp }}/package
+          run-id: 47031194033
+          github-token: ${{ github.token }}
+      - name: Exercise both endpoints on isolated loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          suite="$RUNNER_TEMP/suite"
+          mkdir -m 0755 "$suite"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+            -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+          printf '%s  %s\n' \
+            212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 original.tgz \
+            9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e package/proxy-linux-amd64.tar.gz |
+            sha256sum --check --status
+          tar -xzOf original.tgz -- proxy > "$suite/upstream"
+          printf '%s  %s\n' 56fbaeb7b87c5c1edfd34def168a58c0235e7fb84aba00feee6120b6ec67707e "$suite/upstream" | sha256sum --check --status
+          tar -xzOf package/proxy-linux-amd64.tar.gz -- proxy > "$suite/candidate"
+          chmod 0555 "$suite/upstream" "$suite/candidate"
+          install -m 0444 "$GITHUB_WORKSPACE/.github/replay/observe-direct.py" "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          docker pull --quiet --platform linux/amd64 "$image"
+          timeout --kill-after=5s 330s docker run --rm --pull=never --platform linux/amd64 --init \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$suite,dst=/suite,readonly" --workdir /tmp "$image" \
+            python3 -I -B /suite/observe-direct.py | tee "$RUNNER_TEMP/direct.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: direct-stages
+          path: ${{ runner.temp }}/direct.txt
+          if-no-files-found: error
