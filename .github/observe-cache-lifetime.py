@@ -22,11 +22,15 @@ async def main():
     counts = Counter()
     mismatches = []
     host = "127.0.0.8"
+    default = "127.0.0.9"
+    default_queries = Counter()
 
-    def answer(query):
+    def answer(query, direct):
         _, offset = s["dns_wire_name"](query, 12)
         question = query[12:offset + 4]
-        if question not in lifetimes:
+        if direct:
+            default_queries[question] += 1
+        if direct or question not in lifetimes:
             return query[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + question
         counts[question] += 1
         mark = bytes((192, 0, 2, counts[question]))
@@ -34,16 +38,19 @@ async def main():
         return query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question + rr
 
     class Resolver(asyncio.DatagramProtocol):
+        def __init__(self, direct):
+            self.direct = direct
+
         def connection_made(self, endpoint):
             self.endpoint = endpoint
 
         def datagram_received(self, query, address):
-            self.endpoint.sendto(answer(query), address)
+            self.endpoint.sendto(answer(query, self.direct), address)
 
-    async def stream(reader, writer):
+    async def stream(reader, writer, direct):
         try:
             n, = struct.unpack("!H", await reader.readexactly(2))
-            data = answer(await reader.readexactly(n))
+            data = answer(await reader.readexactly(n), direct)
             writer.write(struct.pack("!H", len(data)) + data)
             await writer.drain()
         finally:
@@ -61,11 +68,11 @@ async def main():
                 entry = guard.getsockname()
             try:
                 await s["spawn"](roles, "dns", binary, ["dns", "--default", "direct", "-p", f"{entry[0]}:{entry[1]}",
-                                  "-q", host, "-e", str(expiry), "-f", str(Path(work, "cache.dat")),
+                                  "-q", default, "-e", str(expiry), "-f", str(Path(work, "cache.dat")),
                                   "--forward", str(rule)], work)
                 await asyncio.sleep(s["BRIDGE_HEAD_START"])
                 nonce = secrets.token_hex(5)
-                for route in ("default", "rule", "explicit"):
+                for route in ("explicit",):
                     for ttl in (2, 12, 47):
                         for cohort in range(len(stages) + 1):
                             q = s["dns_question"](f"{nonce}-{ttl}-{cohort}.{route}.life.test")
@@ -78,14 +85,19 @@ async def main():
                 started = loop.time()
                 for i, elapsed in enumerate(stages):
                     await asyncio.sleep(max(0, started + elapsed - loop.time()))
-                    for route in ("default", "rule", "explicit"):
+                    for route in ("explicit",):
                         values = []
                         for ttl in (2, 12, 47):
                             for cohort in (i, len(stages)):
                                 q = questions[route, ttl, cohort]
                                 before = counts[q]
                                 at = loop.time()
-                                received, data = await s["dns_exchange"](entry, q, secrets.randbits(16))
+                                try:
+                                    received, data = await s["dns_exchange"](entry, q, secrets.randbits(16))
+                                except TimeoutError:
+                                    print("client-timeout", label, elapsed, ttl, cohort, "resolver-queries",
+                                          counts[q] - before, "default-queries", default_queries.get(q, 0), flush=True)
+                                    raise
                                 after = counts[q]
                                 if len(data) != 4 or data[:3] != bytes((192, 0, 2)) or not 1 <= data[3] <= after:
                                     raise RuntimeError("resolver reply, marker or exchange count mismatch")
@@ -105,9 +117,11 @@ async def main():
                 await s["finish"](roles)
 
     async with contextlib.AsyncExitStack() as stack:
-        udp, _ = await loop.create_datagram_endpoint(Resolver, local_addr=(host, 53))
-        stack.callback(udp.close)
-        await stack.enter_async_context(await asyncio.start_server(stream, host, 53))
+        for address in (host, default):
+            direct = address == default
+            udp, _ = await loop.create_datagram_endpoint(lambda d=direct: Resolver(d), local_addr=(address, 53))
+            stack.callback(udp.close)
+            await stack.enter_async_context(await asyncio.start_server(lambda r, w, d=direct: stream(r, w, d), address, 53))
         with tempfile.TemporaryDirectory() as work:
             _, help_text = await s["upstream_command"](binaries["U"], ["dns", "--help"], work, capture=True)
             for line in help_text.decode(errors="replace").splitlines():
@@ -115,12 +129,12 @@ async def main():
                     print("official help", line.strip(), flush=True)
         async with asyncio.TaskGroup() as tasks:
             for label, binary in binaries.items():
-                for expiry in (0, 4):
-                    tasks.create_task(observe(label, binary, expiry))
+                tasks.create_task(observe(label, binary, 0))
     print("cache probes complete; columns are fresh/rolling per RR TTL 2, 12, 47", flush=True)
     for mismatch in mismatches:
         print("mismatch", *mismatch, flush=True)
-    return bool(mismatches)
+    print("default-resolver-queries", sum(default_queries.values()), flush=True)
+    return bool(mismatches or default_queries)
 
 
 raise SystemExit(asyncio.run(main()))

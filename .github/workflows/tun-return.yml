@@ -1,7 +1,7 @@
-name: Compare installed TTL-derived DNS and documented TLS tunnel routes
+name: Exercise the manual TLS web route and isolated explicit-resolver TTL
 on:
   push:
-    branches: [verify/v152-dec03-tls-and-cache]
+    branches: [verify/v152-dec03-manual-http]
 permissions:
   contents: read
   actions: read

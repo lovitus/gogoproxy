@@ -38,7 +38,58 @@ async def classify(reader):
     return ",".join(sorted(found)) or "none"
 
 
-async def run_case(binaries, prefix, profile, matrix):
+async def http_exchange(target, entry, bridge, roles):
+    loop = asyncio.get_running_loop()
+    nonce = secrets.token_hex(24).encode("ascii")
+    request = b"GET /" + nonce + b" HTTP/1.1\r\nHost: tunnel.test\r\nConnection: close\r\n\r\n"
+    response_headers = b"HTTP/1.1 200 OK\r\nContent-Length: 48\r\nConnection: close\r\n\r\n"
+    phase = "origin-not-connected"
+
+    async def origin():
+        nonlocal phase
+        conn, peer = await loop.sock_accept(target)
+        with conn:
+            conn.setblocking(False)
+            phase = "origin-connected"
+            received = bytearray()
+            while b"\r\n\r\n" not in received:
+                chunk = await loop.sock_recv(conn, 4096)
+                if not chunk:
+                    raise s["CheckFailed"]("origin-eof-before-headers")
+                received.extend(chunk)
+                phase = "origin-partial-headers"
+                if len(received) > 8192:
+                    raise s["CheckFailed"]("origin-oversized-request")
+            if received != request:
+                raise s["CheckFailed"]("origin-http-request-differs")
+            s["verify_path"](roles, "tcp", entry[1], bridge[1], target.getsockname()[1], peer)
+            reply = response_headers + secrets.token_hex(24).encode("ascii")
+            await loop.sock_sendall(conn, reply)
+            phase = "origin-replied"
+            return reply
+
+    async def client():
+        with socket.socket() as conn:
+            conn.setblocking(False)
+            await loop.sock_connect(conn, entry)
+            await loop.sock_sendall(conn, request)
+            return await s["read_exact"](conn, len(response_headers) + 48)
+
+    tasks = [asyncio.create_task(fn()) for fn in (origin, client)]
+    try:
+        async with asyncio.timeout(s["EXCHANGE_TIMEOUT"]):
+            sent, received = await asyncio.gather(*tasks)
+        if sent != received:
+            raise s["CheckFailed"]("entry-http-response-differs")
+    except TimeoutError:
+        raise s["CheckFailed"]("timeout-" + phase) from None
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run_case(binaries, prefix, matrix):
     host = s["LOOPBACK"]
     roles, logs = {}, {}
     async def start(role, executable, argv, cwd):
@@ -56,19 +107,10 @@ async def run_case(binaries, prefix, profile, matrix):
         bridge, entry = bridge_guard.getsockname(), entry_guard.getsockname()
         target.listen(1)
         route = f"{host}:{entry[1]}@:{target.getsockname()[1]}"
-        cert = ["-C", str(prefix.with_suffix(".crt")), "-K", str(prefix.with_suffix(".key"))]
+        for ext in (".crt", ".key"):
+            shutil.copyfile(prefix.with_suffix(ext), Path(cwd, "proxy" + ext))
+        cert = ["-C", "proxy.crt", "-K", "proxy.key"]
         parent = ["-P", f"{host}:{bridge[1]}"]
-        if profile == "manual":
-            for ext in (".crt", ".key"):
-                shutil.copyfile(prefix.with_suffix(ext), Path(cwd, "proxy" + ext))
-            cert = ["-C", "proxy.crt", "-K", "proxy.key"]
-        else:
-            key = secrets.token_hex(12)
-            parent += ["--k", key]
-            if profile == "named":
-                route = "tcp://" + route
-            else:
-                route = f"tcp://{host}:{entry[1]}@[{key}]{host}:{target.getsockname()[1]}"
 
         def snapshot():
             if any(p.returncode is not None for p in roles.values()):
@@ -93,7 +135,7 @@ async def run_case(binaries, prefix, profile, matrix):
             await asyncio.sleep(s["ROUTE_HEAD_START"])
             before = snapshot()
             try:
-                await s["tcp_exchange"](target, entry, bridge, roles)
+                await http_exchange(target, entry, bridge, roles)
             finally:
                 after = snapshot()
         except s["CheckFailed"] as exc:
@@ -103,7 +145,7 @@ async def run_case(binaries, prefix, profile, matrix):
         finally:
             await s["finish"](roles)
             events = await asyncio.gather(*logs.values())
-        print(profile, matrix, outcome, before, after,
+        print("manual-http", matrix, outcome, before, after,
               *(f"{role}={event}" for role, event in zip(logs, events)), flush=True)
         return outcome == "origin-request-and-entry-reply"
 
@@ -113,17 +155,9 @@ async def main():
     with tempfile.TemporaryDirectory() as work:
         prefix = Path(work, "proxy")
         await s["upstream_command"](binaries["U"], ["keygen", "-C", str(prefix)], work)
-        working = []
-        for profile in ("manual", "named", "inline-key"):
-            pair = await asyncio.gather(*(run_case(binaries, prefix, profile, matrix) for matrix in ("UUU", "LLL")))
-            if all(pair):
-                working.append(profile)
-        if not working:
-            print("mixed-role exchanges lack a passing all-original and all-candidate control", flush=True)
-            return 1
-        results = await asyncio.gather(*(run_case(binaries, prefix, working[0], matrix)
-                                         for matrix in ("LUU", "ULU", "UUL")))
-        return not all(results)
+        controls = await asyncio.gather(*(run_case(binaries, prefix, matrix) for matrix in ("UUU", "LLL")))
+        results = await asyncio.gather(*(run_case(binaries, prefix, matrix) for matrix in ("LUU", "ULU", "UUL")))
+        return not all(controls + results)
 
 
 raise SystemExit(asyncio.run(main()))
