@@ -16,6 +16,8 @@ from types import SimpleNamespace
 s = runpy.run_path("/suite/tunnel_cli_e2e.py")
 Fail = s["CheckFailed"]
 SERVERS = {"configured": "127.0.0.8", "system": "127.0.0.7"}
+SERVICE = sys.argv[2] if len(sys.argv) == 3 else "sps"
+SUCCESS = "socks-0" if SERVICE == "socks" else "http-200"
 
 
 class DNS:
@@ -106,8 +108,8 @@ async def client(entry, fixture, origin, dns, held, progress, times):
     loop = asyncio.get_running_loop()
     reader, writer = await asyncio.open_connection(*entry)
     try:
-        await s["chain_connect"](reader, writer, "sps", fixture.name, origin.port, progress)
-        if progress.status != "http-200":
+        await s["chain_connect"](reader, writer, SERVICE, fixture.name, origin.port, progress)
+        if progress.status != SUCCESS:
             raise Fail("expected-connect-200")
         times["status_200"] = loop.time()
         dns.release("complete-200")
@@ -137,7 +139,7 @@ async def observe(label, binary, mode, fixture):
         with s["dns_listen_sockets"]() as (guard, _):
             entry = guard.getsockname()
         await s["spawn"](roles, "entry", binary, [
-            "sps", "-t", "tcp", "-p", f"{entry[0]}:{entry[1]}", "--dns-ttl", "30",
+            SERVICE, "-t", "tcp", "-p", f"{entry[0]}:{entry[1]}", "--dns-ttl", "30",
             "--dns-address", "127.0.0.8:53",
         ], work)
         await asyncio.sleep(s["BRIDGE_HEAD_START"])
@@ -181,7 +183,7 @@ async def observe(label, binary, mode, fixture):
              and dns.queries == dns.replies and status is not None and
              (not held or (first is not None and any(dns.replies[f"configured.alias.{typ}.class1"]
                                                      for typ in ("A", "AAAA")))))
-    print(json.dumps(dict(binary=label, case=mode, status=progress.status, phase=progress.phase,
+    print(json.dumps(dict(binary=label, service=SERVICE, case=mode, status=progress.status, phase=progress.phase,
                           termination=end, release=dns.released_by, status_vs_nxdomain_send=order,
                           ms_since_connect=timeline, udp_queries=dns.queries, udp_replies=dns.replies,
                           origin_accepts=origin.connections, origin_sealed=origin.sealed, origin_error=origin.error,
@@ -190,7 +192,9 @@ async def observe(label, binary, mode, fixture):
 
 
 async def main():
-    candidate = sys.argv[1] if len(sys.argv) == 2 else "/suite/new"
+    candidate = sys.argv[1] if len(sys.argv) >= 2 else "/suite/new"
+    if SERVICE not in ("sps", "socks"):
+        raise Fail("unsupported-observation-service")
     binaries = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate=candidate))
     lines = (line.split("#", 1)[0].split() for line in Path("/etc/resolv.conf").read_text().splitlines())
     if [fields[1:] for fields in lines if fields[:1] == ["nameserver"]] != [["127.0.0.7"]]:

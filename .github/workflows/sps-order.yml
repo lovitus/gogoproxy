@@ -1,7 +1,7 @@
-name: Observe SPS CONNECT status and DNS completion order
+name: Observe SOCKS CONNECT status and DNS completion order
 on:
   push:
-    branches: [verify/v152-dec03-close-order]
+    branches: [verify/v152-dec03-socks-order]
 permissions:
   contents: read
   actions: read
@@ -15,21 +15,21 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 62aec73dfca0e9c7a4dca3aa1ed9bf92c7c9372e
+          ref: 063859840adda5c75db3c595f86a7d081ce171f9
           path: product
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-connect-linux-amd64
+          name: candidate-sps-order-linux-amd64
           path: ${{ runner.temp }}/installed
-          run-id: 47101080462
+          run-id: 47106581894
           github-token: ${{ github.token }}
       - name: Observe the installed packages on isolated loopback
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           mkdir -m 0755 suite
-          printf '%s  installed/proxy-linux-amd64.tar.gz\n' 79ab6e9f13248b06f30a427172ac2d4faaa443b94821a2a04b214cdc1a0ca65f | sha256sum -c
+          printf '%s  installed/proxy-linux-amd64.tar.gz\n' 02d24f12d4083afd7fad0c43c152e09ce7bdef17922d48fbe28e417526228b77 | sha256sum -c
           curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
             -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
           printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
@@ -43,10 +43,10 @@ jobs:
             --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
             --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B /suite/observe-sps-close.py | tee "$RUNNER_TEMP/sps-order.txt"
+            "$image" python3 -I -B /suite/observe-sps-close.py /suite/new socks | tee "$RUNNER_TEMP/socks-order.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: installed-sps-order
-          path: ${{ runner.temp }}/sps-order.txt
+          name: installed-socks-order
+          path: ${{ runner.temp }}/socks-order.txt
           if-no-files-found: error
