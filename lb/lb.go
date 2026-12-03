@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -292,11 +293,17 @@ func (b *Balancer) Select(clientAddr, targetAddr string) *Upstream {
 		return b.haNode
 	}
 	node := b.pick(clientAddr, targetAddr)
+	if node == nil && b.onlyHA {
+		if b.haNode != nil && b.haNode.health.Load() == untested {
+			return b.haNode
+		}
+		// A standby can serve traffic before its second successful probe.
+		// Advance past the failed parent even when no standby is confirmed.
+		next := (slices.Index(b.upstreams, b.haNode) + 1) % len(b.upstreams)
+		node = b.upstreams[next]
+	}
 	if node == nil {
 		first := b.upstreams[0]
-		if b.onlyHA {
-			b.haNode = first
-		}
 		if first.health.Load() == untested {
 			return first
 		}
