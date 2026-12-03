@@ -30,9 +30,9 @@ TRANSFER_SIZES = ((65791, 17011), (113917, 32477))
 
 
 def login_page():
-    with closing(http.client.HTTPConnection(LOOPBACK, 32080, timeout=3)) as http:
-        http.request("GET", "/login/index")
-        response = http.getresponse()
+    with closing(http.client.HTTPConnection(LOOPBACK, 32080, timeout=3)) as connection:
+        connection.request("GET", "/login/index")
+        response = connection.getresponse()
         return response.status == 200 and b"/login/captcha" in response.read(262144)
 
 
