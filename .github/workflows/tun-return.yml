@@ -1,7 +1,7 @@
-name: Exercise the manual TLS web route and isolated explicit-resolver TTL
+name: Observe DNS exact-rule fallback and authentication boundaries
 on:
   push:
-    branches: [verify/v152-dec03-manual-http]
+    branches: [verify/v152-dec03-forward-default]
 permissions:
   contents: read
   actions: read
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [cache-lifetime, multi-tls]
+        fixture: [dns-forward]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
