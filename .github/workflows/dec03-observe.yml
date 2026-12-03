@@ -1,0 +1,88 @@
+name: Diagnose the two observed compatibility differences
+on:
+  push:
+    branches: [verify/v152-dec03-diagnostics]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: test-only-linux-amd64
+          path: ${{ runner.temp }}/package
+          run-id: 47027558031
+          github-token: ${{ github.token }}
+      - name: Compare the default and explicitly selected WSS listener
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          bin="$RUNNER_TEMP/suite"
+          mkdir -m 0755 "$bin"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 120 --max-redirs 5 -o "$RUNNER_TEMP/original.tgz" \
+            https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+          (cd "$RUNNER_TEMP" && printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c)
+          tar -xzOf "$RUNNER_TEMP/original.tgz" -- proxy > "$bin/upstream"
+          (cd "$bin" && printf '%s  upstream\n' 56fbaeb7b87c5c1edfd34def168a58c0235e7fb84aba00feee6120b6ec67707e | sha256sum -c)
+          tar -xzOf "$RUNNER_TEMP/package/proxy-linux-amd64.tar.gz" -- proxy > "$bin/candidate"
+          chmod 0555 "$bin/upstream" "$bin/candidate"
+          install -m 0444 .github/replay/observe-wss.py acceptance/{package_cli_e2e.py,tunnel_cli_e2e.py} "$bin/"
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          docker pull --quiet --platform linux/amd64 "$image"
+          timeout --kill-after=5s 95s docker run --rm --pull=never --platform linux/amd64 \
+            --init --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$bin,dst=/suite,readonly" --workdir /tmp "$image" \
+            python3 -I -B /suite/observe-wss.py > "$RUNNER_TEMP/wss.txt"
+          cat "$RUNNER_TEMP/wss.txt"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        if: ${{ !cancelled() }}
+        with:
+          go-version-file: go.mod
+      - name: Classify the original DNS result
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/replay/restore.sh dec01
+          cd "$RUNNER_TEMP/dec01"
+          rc=0
+          go test -race -json -mod=readonly -count=1 -tags=with_gvisor \
+            -run '^TestDirectTCPDNSFallback$/^custom-a-silent-aaaa$' ./services/http \
+            > "$RUNNER_TEMP/dns.jsonl" 2> "$RUNNER_TEMP/dns.stderr" || rc=$?
+          jq -rs --argjson rc "$rc" '
+            ["process-exit=\($rc)"] +
+            [ .[] | select(.Test=="TestDirectTCPDNSFallback/custom-a-silent-aaaa") |
+              if .Action == "output" then
+                (.Output // "") |
+                if test("origin requests=[0-9]+ HTTP [0-9]+") then match("origin requests=[0-9]+ HTTP [0-9]+").string
+                elif test("A=[0-9]+ AAAA=[0-9]+ jumper requests=[0-9]+") then match("A=[0-9]+ AAAA=[0-9]+ jumper requests=[0-9]+").string
+                elif contains("context deadline exceeded") then "request-deadline"
+                elif contains("unexpected EOF") then "unexpected-eof"
+                elif test("EOF\\s*$") then "eof"
+                elif test("[Tt]imeout") then "timeout"
+                elif contains("connection reset by peer") then "peer-reset"
+                elif contains("no such host") then "dns-no-such-host"
+                elif test("direct_dns_test.go:[0-9]+:") then "other-test-diagnostic"
+                else empty end
+              elif .Action=="fail" or .Action=="pass" or .Action=="skip" then .Action else empty end ] | .[]' \
+            "$RUNNER_TEMP/dns.jsonl" > "$RUNNER_TEMP/dns.txt"
+          cat "$RUNNER_TEMP/dns.txt"
+          [[ $rc == 1 ]] && grep -Fxq fail "$RUNNER_TEMP/dns.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: classified-observations
+          path: |
+            ${{ runner.temp }}/wss.txt
+            ${{ runner.temp }}/dns.txt
+          if-no-files-found: error
