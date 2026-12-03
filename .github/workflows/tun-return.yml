@@ -1,114 +1,52 @@
-name: Verify HTTP DNS recovery on the installed candidate
+name: Observe DNS cache lifetimes on the existing packages
 on:
   push:
-    branches: [verify/v152-dec03-dns-receipts]
+    branches: [verify/v152-dec03-dns-lifetime]
 permissions:
   contents: read
   actions: read
-env:
-  PRODUCT: 5334a62791fff58b83cb4294c55b6ab588b13dcd
 jobs:
-  installed:
+  observe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.PRODUCT }}
           persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          go-version-file: go.mod
+          ref: 5334a62791fff58b83cb4294c55b6ab588b13dcd
+          path: product
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: verified-tun-linux-amd64
-          path: ${{ runner.temp }}/baseline
-          run-id: 47073031302
-          github-token: ${{ github.token }}
-      - name: Install the old package and build the candidate once
-        id: package
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/baseline"
-          printf '%s  proxy-linux-amd64.tar.gz\n' 83013db70911bdd75b978c23854efc6d28d396b09d9b4bcb4f4e5dba2b2cb86d | sha256sum -c
-          mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed" "$RUNNER_TEMP/suite" "$RUNNER_TEMP/results"
-          tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
-          install -m 0555 "$RUNNER_TEMP/dist/proxy" "$RUNNER_TEMP/suite/old"
-          cd "$GITHUB_WORKSPACE"
-          CGO_ENABLED=0 go build -mod=readonly -tags=with_gvisor -trimpath \
-            -ldflags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY" -o "$RUNNER_TEMP/dist/proxy" .
-          (cd "$RUNNER_TEMP/dist" && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
-          tar -xzf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
-          (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/results/package.sha256"
-          install -m 0555 "$RUNNER_TEMP/installed/proxy" "$RUNNER_TEMP/suite/new"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
           name: candidate-http-dns-linux-amd64
-          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
-          if-no-files-found: error
-      - name: Compare a recovering and a permanently missing alias over one CONNECT
+          path: ${{ runner.temp }}/installed
+          run-id: 47081344855
+          github-token: ${{ github.token }}
+      - name: Compare expiry without restarting the proxy or rebuilding it
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
+          mkdir -m 0755 suite
+          printf '%s  installed/proxy-linux-amd64.tar.gz\n' 2520390d7fc5e9cdcb5516ddf1f3a3bbcd5434223ac97b880cb96c023ee4154f | sha256sum -c
           curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
             -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
           printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
           tar -xzOf original.tgz -- proxy > suite/upstream
-          chmod 0555 suite/upstream
-          install -m 0444 "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" suite/
+          tar -xzOf installed/proxy-linux-amd64.tar.gz -- proxy > suite/new
+          chmod 0555 suite/{upstream,new}
+          install -m 0444 "$GITHUB_WORKSPACE/product/acceptance/tunnel_cli_e2e.py" "$GITHUB_WORKSPACE/.github/observe-cache-lifetime.py" suite/
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
-          timeout --kill-after=4s 150s docker run --rm -i --pull=never --platform linux/amd64 --init \
+          timeout --kill-after=4s 100s docker run --rm --pull=never --platform linux/amd64 --init \
             --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
             --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B - <<'PY' | tee results/cname.txt
-          import asyncio
-          import runpy
-          import tempfile
-          from types import SimpleNamespace
-
-          suite = runpy.run_path("/suite/tunnel_cli_e2e.py")
-          async def main():
-              paths = suite["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/new"))
-              old = suite["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/old"))
-              outcomes = {}
-              for label, binary in (("U", paths["U"]), ("old", old["L"]), ("L", paths["L"])):
-                  with tempfile.TemporaryDirectory() as work:
-                      outcomes[label] = await suite["dns_suite"]({label: binary}, work, http_retry_only=True)
-              return outcomes != {"U": 0, "old": 1, "L": 0}
-          raise SystemExit(asyncio.run(main()))
-          PY
-          for profile in recovered missing; do
-            grep -Fxq "stage=dns.http-cname-retry.$profile.old result=FAIL criterion=cold-alias-only-one-lookup-then-http-502" results/cname.txt
-            expected=second-lookup-and-origin-reply
-            if [[ $profile == missing ]]; then expected=second-lookup-then-eof-without-origin; fi
-            for role in U L; do
-              grep -Fxq "stage=dns.http-cname-retry.$profile.$role result=PASS criterion=$expected" results/cname.txt
-            done
-          done
-      - name: Smoke the installed CLI and SSH
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed"
-          python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy"
-          echo 'installed-cli-and-ssh pass' > "$RUNNER_TEMP/results/smoke.txt"
-      - name: Compare the full Linux DNS workflows
-        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
-          timeout --kill-after=4s 480s docker run --rm --pull=never --platform linux/amd64 --init \
-            --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
-            --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
-            --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B /suite/tunnel_cli_e2e.py --family dns --upstream /suite/upstream --candidate /suite/new \
-            | tee results/full-dns.txt
+            "$image" python3 -I -B /suite/observe-cache-lifetime.py | tee "$RUNNER_TEMP/cache-lifetime.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: installed-cname-results
-          path: ${{ runner.temp }}/results
+          name: cache-lifetime-observations
+          path: ${{ runner.temp }}/cache-lifetime.txt
           if-no-files-found: error
