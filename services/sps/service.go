@@ -670,6 +670,12 @@ func (s *Service) serveHTTPRequest(ctx context.Context, conn, relayConn net.Conn
 		status := http.StatusBadGateway
 		if errors.Is(err, errMalformedClientAuth) {
 			status = http.StatusProxyAuthRequired
+		} else if probe, ok := conn.(*peekConn); ok && req.ProtoMajor == 1 && req.Method == http.MethodConnect &&
+			target == host && ctx.Err() == nil && errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+			// Only the plain TCP HTTP/1 entry was observed acknowledging this miss.
+			if _, plainTCP := probe.Conn.(*net.TCPConn); plainTCP {
+				status = http.StatusOK
+			}
 		}
 		_ = utils.WriteProxyStatus(conn, status)
 		return

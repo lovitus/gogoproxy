@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	mdns "github.com/miekg/dns"
@@ -26,9 +26,11 @@ type queryKey struct {
 }
 
 type cachedReply struct {
-	packet  []byte
-	expires time.Time
-	pending atomic.Bool
+	packet   []byte
+	renewFor time.Duration
+	mu       sync.Mutex
+	expires  time.Time
+	saved    time.Time // expiration last checkpointed by this process
 }
 
 func dnsQueryKey(req *mdns.Msg, size int) (queryKey, bool) {
@@ -89,11 +91,7 @@ func cacheableResponse(packet []byte) (*mdns.Msg, bool) {
 	return msg, true
 }
 
-func newCachedReply(packet []byte, ttl time.Duration) (*cachedReply, bool) {
-	msg, ok := cacheableResponse(packet)
-	if !ok {
-		return nil, false
-	}
+func newCachedReply(msg *mdns.Msg, packet []byte, ttl time.Duration) *cachedReply {
 	// v15.2 uses the configured lifetime for positive answers. With zero
 	// configured it uses the first RR's TTL, falling back to 300 seconds.
 	// The lifetime of the local entry does not rewrite the RR on the wire.
@@ -107,10 +105,33 @@ func newCachedReply(packet []byte, ttl time.Duration) (*cachedReply, bool) {
 	}
 	wire := bytes.Clone(packet)
 	binary.BigEndian.PutUint16(wire, 0)
-	return &cachedReply{packet: wire, expires: time.Now().Add(ttl)}, true
+	entry := &cachedReply{packet: wire, expires: time.Now().Add(ttl)}
+	if msg.Rcode != mdns.RcodeSuccess || len(msg.Answer) == 0 || msg.AuthenticatedData {
+		return entry
+	}
+	// A local cache hit does not revalidate a DNSSEC signature.
+	for _, section := range [...][]mdns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			if typ := rr.Header().Rrtype; typ == mdns.TypeRRSIG || typ == mdns.TypeSIG {
+				return entry
+			}
+		}
+	}
+	entry.renewFor = ttl
+	return entry
 }
 
 func (r *cachedReply) forID(id uint16) []byte {
+	r.mu.Lock()
+	now := time.Now()
+	if !now.Before(r.expires) {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.renewFor > 0 {
+		r.expires = now.Add(r.renewFor)
+	}
+	r.mu.Unlock()
 	packet := bytes.Clone(r.packet)
 	binary.BigEndian.PutUint16(packet, id)
 	return packet

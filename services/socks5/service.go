@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -649,7 +650,12 @@ func (s *Service) handleConnect(ctx context.Context, conn net.Conn, targetAddr, 
 		return s.dialConnect(ctx, conn, targetAddr, policy, &bound)
 	})
 	if err != nil {
-		sendReply(conn, repHostUnreach, nil)
+		reply := byte(repHostUnreach)
+		// v15.2 acknowledges this direct alias miss on plain TCP, then closes.
+		if _, plainTCP := conn.(*net.TCPConn); plainTCP && ctx.Err() == nil && errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+			reply = repSuccess
+		}
+		_ = sendReply(conn, reply, nil)
 		utils.Warn("socks5 connect %s: %v", targetAddr, err)
 		return
 	}
