@@ -209,4 +209,5 @@ async def main():
     return int(any(x != "independent-reply-while-bridge-paused" for x in controls))
 
 
-raise SystemExit(asyncio.run(main()))
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

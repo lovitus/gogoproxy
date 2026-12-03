@@ -1,7 +1,7 @@
 name: Observe v15.2 single-target P2P negotiation
 on:
   push:
-    branches: [verify/v152-dec03-p2p]
+    branches: [verify/v152-dec03-loopback]
 permissions:
   contents: read
   actions: read
@@ -37,17 +37,94 @@ jobs:
           printf '%s  %s\n' 56fbaeb7b87c5c1edfd34def168a58c0235e7fb84aba00feee6120b6ec67707e "$suite/upstream" | sha256sum --check --status
           tar -xzOf package/proxy-linux-amd64.tar.gz -- proxy > "$suite/candidate"
           chmod 0555 "$suite/upstream" "$suite/candidate"
-          install -m 0444 "$GITHUB_WORKSPACE/.github/replay/observe-direct.py" "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
+          install -m 0444 "$GITHUB_WORKSPACE"/.github/replay/observe-{direct,loopback}.py "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
           timeout --kill-after=5s 330s docker run --rm --pull=never --platform linux/amd64 --init \
-            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --network none --cap-drop ALL --cap-add NET_RAW --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
             --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
             --mount "type=bind,src=$suite,dst=/suite,readonly" --workdir /tmp "$image" \
-            python3 -I -B /suite/observe-direct.py | tee "$RUNNER_TEMP/direct.txt"
+            python3 -I -B /suite/observe-loopback.py | tee "$RUNNER_TEMP/direct.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: direct-stages
           path: ${{ runner.temp }}/direct.txt
+          if-no-files-found: error
+  installed-entry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [tun, panel]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-proxy-linux-amd64
+          path: ${{ runner.temp }}/package
+          run-id: 47031194033
+          github-token: ${{ github.token }}
+      - name: Stage verified inputs
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          umask 077
+          suite="$RUNNER_TEMP/suite"
+          mkdir -m 0755 "$suite"
+          cd "$RUNNER_TEMP"
+          printf '%s  package/proxy-linux-amd64.tar.gz\n' 9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e |
+            sha256sum --check --status
+          tar -xzOf package/proxy-linux-amd64.tar.gz -- proxy > "$suite/candidate"
+          chmod 0555 "$suite/candidate"
+          script="acceptance/${SERVICE}_cli_e2e.py"
+          git -C "$GITHUB_WORKSPACE" show "0e34883d17b40d0c0277a590f317c76b38314457:$script" > "$suite/old.py"
+          install -m 0444 "$GITHUB_WORKSPACE/$script" "$suite/new.py"
+          install -m 0444 "$GITHUB_WORKSPACE/.github/replay/classify-entry.py" "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
+          chmod 0444 "$suite/old.py"
+          if [[ $SERVICE == panel ]]; then
+            fetch=(curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120)
+            "${fetch[@]}" -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+            "${fetch[@]}" -o panel.tgz https://github.com/snail007/proxy_admin_free/releases/download/v5.3/proxy-admin_linux-amd64.tar.gz
+            printf '%s  %s\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 original.tgz \
+              1476feb3f33c87b4ea1ad8f4edc7cb5004559c48453c9f4ec6d7280438ad4537 panel.tgz | sha256sum --check --status
+            tar -xzOf original.tgz -- proxy > "$suite/upstream"
+            tar -xzOf panel.tgz -- proxy-admin > "$suite/panel"
+            chmod 0555 "$suite/upstream" "$suite/panel"
+            docker pull --quiet --platform linux/amd64 docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          fi
+      - name: Compare the installed entry with both fixtures
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          suite="$RUNNER_TEMP/suite"
+          result=0
+          for phase in old new; do
+            if [[ $SERVICE == tun ]]; then
+              parent_ns=$(readlink /proc/self/ns/net)
+              command=(timeout --kill-after=4s 150s sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin
+                unshare --net --mount --pid --fork --kill-child --mount-proc --
+                /usr/bin/python3 -I -B "$suite/classify-entry.py" "$phase" tun "$suite/$phase.py" "$suite/candidate" "$parent_ns")
+            else
+              image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+              command=(timeout --kill-after=5s 520s docker run --rm --pull=never --platform linux/amd64 --init
+                --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534
+                --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=256m,mode=1777' --pids-limit 256
+                --mount "type=bind,src=$suite,dst=/suite,readonly" --workdir /tmp "$image"
+                python3 -I -B /suite/classify-entry.py "$phase" panel "/suite/$phase.py" /suite/upstream /suite/candidate /suite/panel)
+            fi
+            "${command[@]}" | tee -a "$RUNNER_TEMP/entry.txt" || result=1
+          done
+          exit "$result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: entry-${{ matrix.service }}
+          path: ${{ runner.temp }}/entry.txt
           if-no-files-found: error
