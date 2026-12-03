@@ -1,0 +1,391 @@
+name: Proxy CLI interop v15.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      family:
+        description: Select a CLI compatibility suite
+        required: true
+        type: choice
+        options: [all, update, transport, jumper, forward, dns, rhttp, sps, lifecycle, callbacks, cluster, panel, bind, tun, redir, p2p, both, mux, multi]
+        default: all
+      udp:
+        description: Include UDP routing, independent sources and empty datagrams
+        type: boolean
+        default: true
+      plain_only:
+        description: Require plaintext bridge transport for every selected family
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native-linux-arm64-update:
+    if: ${{ inputs.family == 'update' || inputs.family == 'all' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify release selection and installation on ARM64
+        run: go test -mod=readonly -tags=with_gvisor ./cmd -run '^Test(UpdateReleaseAssetSelection|UpdateLinuxARM64V8Install|LatestUpdateWithoutPlatformAsset)$'
+      - name: Upgrade a disposable installation from the v15.2 free release
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          UPDATE_MIRROR: 'false'
+        run: |
+          set -euo pipefail
+          umask 077
+          install_dir=$(mktemp -d "$RUNNER_TEMP/goproxy-arm64.XXXXXXXX")
+          test "$(uname -m)" = aarch64
+          go build -mod=readonly -trimpath -tags=with_gvisor -o "$install_dir/proxy" \
+            -ldflags='-X goproxy/cmd.Version=v15.1 -X goproxy/cmd.updateRepository=snail007/goproxy' .
+          cd "$install_dir"
+          ./proxy update --version v15.2 --sha256 3bbfee1e544b19827367de461c56a99842155a0f54c590f2063b728dccb004fa
+          printf '%s  proxy\n' 4613fd55284b9ff5a7050cb8bda205b592429a0f9b6d9e3ddc43a48c21c5c5a2 | sha256sum --check
+          test -x proxy
+          echo 'stage=update.arm64 result=PASS criterion=installed-v152-free-image' >> "$GITHUB_STEP_SUMMARY"
+
+  native-windows-update:
+    if: ${{ inputs.family == 'update' || inputs.family == 'all' }}
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify installed PE image and rejection paths
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $candidate = Join-Path $env:RUNNER_TEMP 'proxy-windows.exe'
+          go build -mod=readonly -trimpath -tags=with_gvisor -o $candidate .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B acceptance/update_cli_e2e.py $candidate >> $env:GITHUB_STEP_SUMMARY
+          exit $LASTEXITCODE
+
+  native-darwin:
+    if: ${{ inputs.family == 'dns' || inputs.family == 'update' || inputs.family == 'all' }}
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the native macOS CLI
+        id: native_build
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          go build -mod=readonly -trimpath -tags=with_gvisor -o "$RUNNER_TEMP/proxy-macos" .
+      - name: Verify macOS DNS and compare native UDP replies
+        if: ${{ inputs.family == 'dns' || inputs.family == 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = arm64
+          reference=$(mktemp -d "$RUNNER_TEMP/goproxy-dns-reference.XXXXXXXX")
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-redirs 5 --connect-timeout 15 --max-time 120 --output "$reference/upstream.tgz" \
+            https://github.com/snail007/goproxy/releases/download/v15.2/proxy-darwin-arm64.tar.gz
+          (cd "$reference" && printf '%s  upstream.tgz\n' cdf52ae44080504856e46d7d9b4b3782bdffbf8ac2b2086ed6299f3e3ae549e4 | shasum -a 256 -c -s)
+          tar -xzOf "$reference/upstream.tgz" -- proxy > "$reference/proxy"
+          (cd "$reference" && printf '%s  proxy\n' f78beb6ed02640beeb1faf7755a736959bacfa64be469548ac64e2ad53bcb2de | shasum -a 256 -c -s)
+          chmod 0500 "$reference/proxy"
+          python3 -I -B acceptance/darwin_dns_cli_e2e.py "$RUNNER_TEMP/proxy-macos" "$reference/proxy" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check DNS framing and receive-side packet information on macOS
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' && (inputs.family == 'dns' || inputs.family == 'all') }}
+        run: go test -mod=readonly -tags=with_gvisor ./services/dns -count=1 -run '^Test(DNSProxyEmptyE2E|DNSTCPListenerLifecycle|DNSListenerBindRollback)$'
+      - name: Verify macOS update and rollback
+        if: ${{ !cancelled() && steps.native_build.outcome == 'success' && (inputs.family == 'update' || inputs.family == 'all') }}
+        run: |
+          set -euo pipefail
+          python3 -I -B acceptance/update_cli_e2e.py "$RUNNER_TEMP/proxy-macos" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ASSET_URL: https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+      ARCHIVE_SHA256: 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555
+      BINARY_SHA256: 56fbaeb7b87c5c1edfd34def168a58c0235e7fb84aba00feee6120b6ec67707e
+      # Official Python 3.12 slim bookworm Linux amd64 manifest.
+      RUNTIME: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Prepare verified executables
+        id: prepare
+        env:
+          NAMESPACE_ONLY: ${{ inputs.family == 'bind' || inputs.family == 'tun' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/goproxy-interop.XXXXXXXX")
+          printf 'work=%s\n' "$work" >> "$GITHUB_OUTPUT"
+          mkdir -m 0755 "$work/bin"
+          mkdir -m 0700 "$work/results"
+          criterion=official-https-download
+          trap 'printf "stage=prepare result=FAIL criterion=%s\n" "$criterion" | tee -a "$work/results/prepare.txt"' ERR
+          if [[ "$NAMESPACE_ONLY" != true ]]; then
+            curl --fail --silent --location --proto '=https' --proto-redir '=https' \
+              --max-redirs 5 --connect-timeout 15 --max-time 120 \
+              --output "$work/upstream.tgz" "$ASSET_URL"
+            criterion=archive-digest
+            printf '%s  %s\n' "$ARCHIVE_SHA256" "$work/upstream.tgz" | sha256sum --check --status
+            criterion=release-member
+            tar -xzOf "$work/upstream.tgz" -- proxy > "$work/bin/upstream" 2>/dev/null
+            criterion=binary-digest
+            printf '%s  %s\n' "$BINARY_SHA256" "$work/bin/upstream" | sha256sum --check --status
+            chmod 0555 "$work/bin/upstream"
+            criterion=offline-runtime-image
+            docker pull --quiet --platform linux/amd64 "$RUNTIME" >/dev/null 2>&1
+          fi
+          criterion=candidate-dependencies
+          go mod download >/dev/null 2>&1
+          criterion=candidate-build
+          GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath \
+            -tags=with_gvisor -ldflags='-s -w' -o "$work/bin/candidate" . >/dev/null 2>&1
+          criterion=harness-input
+          install -m 0444 acceptance/tunnel_cli_e2e.py "$work/bin/tunnel_cli_e2e.py"
+          install -m 0444 acceptance/package_cli_e2e.py "$work/bin/package_cli_e2e.py"
+          install -m 0444 acceptance/tun_cli_e2e.py "$work/bin/tun_cli_e2e.py"
+          install -m 0444 acceptance/update_cli_e2e.py "$work/bin/update_cli_e2e.py"
+          chmod 0555 "$work/bin/candidate"
+          candidate_sha=$(sha256sum "$work/bin/candidate" | cut -d' ' -f1)
+          harness_sha=$(sha256sum "$work/bin/tunnel_cli_e2e.py" | cut -d' ' -f1)
+          {
+            printf 'repository=%s\ncommit=%s\nrun=%s\nattempt=%s\n' \
+              "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            if [[ "$NAMESPACE_ONLY" != true ]]; then
+              printf 'release=v15.2-free-linux-amd64\narchive_sha256=%s\nupstream_sha256=%s\nruntime=%s\n' \
+                "$ARCHIVE_SHA256" "$BINARY_SHA256" "$RUNTIME"
+            fi
+            printf 'candidate_sha256=%s\nharness_sha256=%s\n' "$candidate_sha" "$harness_sha"
+            printf 'package_harness_sha256=%s\n' "$(sha256sum "$work/bin/package_cli_e2e.py" | cut -d' ' -f1)"
+            printf 'tun_harness_sha256=%s\n' "$(sha256sum "$work/bin/tun_cli_e2e.py" | cut -d' ' -f1)"
+            printf 'update_harness_sha256=%s\n' "$(sha256sum "$work/bin/update_cli_e2e.py" | cut -d' ' -f1)"
+          } > "$work/results/provenance.txt"
+          printf '%s\n' 'stage=prepare result=PASS criterion=selected-suite-inputs' | tee "$work/results/prepare.txt"
+
+      - name: Exercise selected families on isolated loopback
+        if: ${{ inputs.family != 'bind' && inputs.family != 'tun' && inputs.family != 'update' && inputs.family != 'panel' }}
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          FAMILY: ${{ inputs.family }}
+          WITH_UDP: ${{ inputs.udp }}
+          PLAIN_ONLY: ${{ inputs.plain_only }}
+        run: |
+          set -euo pipefail
+          umask 077
+          case "$FAMILY" in
+            all) selected=(transport jumper forward dns rhttp sps lifecycle callbacks cluster redir p2p mux multi) ;;
+            both) selected=(mux multi) ;;
+            transport|jumper|forward|dns|rhttp|sps|lifecycle|callbacks|cluster|redir|p2p|mux|multi) selected=("$FAMILY") ;;
+            *) printf '%s\n' 'stage=setup result=FAIL criterion=family-input'; exit 2 ;;
+          esac
+          extra=()
+          if [[ "$WITH_UDP" == true ]]; then extra+=(--udp); fi
+          if [[ "$PLAIN_ONLY" == true ]]; then extra+=(--plain-only); fi
+          printf 'family=%s\nudp=%s\nplain_only=%s\n' "$FAMILY" "$WITH_UDP" "$PLAIN_ONLY" >> "$WORK/results/provenance.txt"
+          cidfile=''
+          remove_owned_container() {
+            local id
+            if [[ -n "$cidfile" && -s "$cidfile" ]]; then
+              IFS= read -r id < "$cidfile" || [[ -n "$id" ]] || return 1
+              [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+              timeout --kill-after=2s 8s docker rm --force "$id" >/dev/null 2>&1 || return 1
+            fi
+            cidfile=''
+          }
+          trap 'remove_owned_container' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          result=0
+          for family in "${selected[@]}"; do
+            cidfile="$WORK/$family.cid"
+            output="$WORK/results/$family.txt"
+            container=(docker run --pull=never --platform linux/amd64 --cidfile "$cidfile"
+              --init --network none --cap-drop ALL --security-opt no-new-privileges
+              --user 65534:65534 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777'
+              --pids-limit 256 --mount "type=bind,src=$WORK/bin,dst=/suite,readonly" --workdir /tmp)
+            if [[ "$family" == dns ]]; then
+              container+=(--dns 127.0.0.7 --sysctl net.ipv4.ip_unprivileged_port_start=0)
+            elif [[ "$family" == cluster ]]; then
+              container+=(--add-host=cluster-controller.test:127.0.0.1)
+            elif [[ "$family" == rhttp ]]; then
+              container+=(--add-host=rhttp-bind.test:127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=80)
+            fi
+            if [[ "$family" == redir ]]; then
+              # Configure only this disposable namespace. The test and both
+              # proxies remain unprivileged, with no access to the Docker host.
+              if ! "${container[@]}" --detach "$RUNTIME" sleep 180 >/dev/null; then
+                printf '%s\n' 'stage=redir result=FAIL criterion=namespace-create' | tee "$output"
+                exit 1
+              fi
+              id=$(cat "$cidfile")
+              pid=$(docker inspect --format '{{.State.Pid}}' "$id")
+              listen=28152
+              target=18152
+              if ! [[ "$id" =~ ^[0-9a-f]{64}$ && "$pid" =~ ^[1-9][0-9]*$ ]] ||
+                 ! sudo -n nsenter --target "$pid" --net -- /bin/bash -ceu '
+                   [[ $(readlink /proc/self/ns/net) != "$1" ]]
+                   [[ $(ip -o link show | cut -d" " -f2) == lo: ]]
+                   iptables -w 3 -t nat -A OUTPUT -o lo -s 127.0.0.2/32 -d 127.0.0.3/32 \
+                     -p tcp --dport "$2" -j REDIRECT --to-ports "$3"
+                 ' _ "$(readlink /proc/self/ns/net)" "$target" "$listen"; then
+                printf '%s\n' 'stage=redir result=FAIL criterion=namespace-nat-setup' | tee "$output"
+                exit 1
+              fi
+              command=(docker exec --env "REDIRECT_LISTEN_PORT=$listen" --env "REDIRECT_TARGET_PORT=$target" "$id")
+            else
+              command=("${container[@]}" "$RUNTIME")
+            fi
+            set +e
+            timeout --kill-after=8s 560s "${command[@]}" python3 -I -B /suite/tunnel_cli_e2e.py \
+              --upstream /suite/upstream --candidate /suite/candidate --family "$family" "${extra[@]}" \
+              2>/dev/null | LC_ALL=C awk '
+                NF == 3 && length($0) <= 180 &&
+                  $1 ~ /^stage=[A-Za-z0-9.-]+$/ &&
+                  $2 ~ /^result=(INFO|START|PASS|FAIL|LIMIT|BASELINE_FAIL|BLOCKED)$/ &&
+                  $3 ~ /^criterion=[a-z0-9.-]+$/ { print; next }
+                { invalid=1 }
+                END { if (invalid) exit 1 }
+              ' > "$output"
+            codes=("${PIPESTATUS[@]}")
+            set -e
+            if ! remove_owned_container; then
+              printf '%s\n' 'stage=container result=FAIL criterion=owned-container-cleanup' >> "$output"
+              cat "$output"
+              exit 1
+            fi
+            if (( codes[1] != 0 )); then
+              printf '%s\n' 'stage=container result=FAIL criterion=unexpected-output-suppressed' >> "$output"
+              result=1
+            elif (( codes[0] != 0 )); then
+              case "${codes[0]}" in
+                124|137) reason='container-deadline' ;;
+                125|126|127) reason='container-start' ;;
+                *) reason='selected-matrix-incomplete' ;;
+              esac
+              printf 'stage=container result=FAIL criterion=%s\n' "$reason" >> "$output"
+              result=1
+            elif ! grep -Fxq 'stage=run result=PASS criterion=selected-matrix' "$output"; then
+              printf '%s\n' 'stage=container result=FAIL criterion=missing-final-verdict' >> "$output"
+              result=1
+            fi
+            cat "$output"
+          done
+          exit "$result"
+
+      - name: Compare per-mapping byte counts in ProxyAdmin Free v5.3
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.family == 'all' || inputs.family == 'panel') }}
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          PANEL_ASSET: https://github.com/snail007/proxy_admin_free/releases/download/v5.3/proxy-admin_linux-amd64.tar.gz
+          PANEL_ARCHIVE_SHA256: 1476feb3f33c87b4ea1ad8f4edc7cb5004559c48453c9f4ec6d7280438ad4537
+          PANEL_BINARY_SHA256: 5b14afe201c0d21f47eac0f9786f6a84c42066a2d6889fe3f43edd128a53eee7
+        run: |
+          set -euo pipefail
+          umask 077
+          report="$WORK/results/panel.txt"
+          criterion=official-panel-download
+          trap 'printf "stage=panel result=FAIL criterion=%s\n" "$criterion" | tee -a "$report"' ERR
+          curl --fail --silent --location --proto '=https' --proto-redir '=https' --max-redirs 5 \
+            --connect-timeout 15 --max-time 120 -o "$WORK/panel.tgz" "$PANEL_ASSET"
+          criterion=panel-archive-digest
+          printf '%s  %s\n' "$PANEL_ARCHIVE_SHA256" "$WORK/panel.tgz" | sha256sum --check --status
+          criterion=panel-executable-digest
+          tar -xzOf "$WORK/panel.tgz" -- proxy-admin > "$WORK/bin/panel"
+          printf '%s  %s\n' "$PANEL_BINARY_SHA256" "$WORK/bin/panel" | sha256sum --check --status
+          chmod 0555 "$WORK/bin/panel"
+          install -m 0444 acceptance/panel_cli_e2e.py "$WORK/bin/panel_cli_e2e.py"
+          printf 'panel_release=v5.3-free-linux-amd64\npanel_archive_sha256=%s\npanel_sha256=%s\n' \
+            "$PANEL_ARCHIVE_SHA256" "$PANEL_BINARY_SHA256" >> "$WORK/results/provenance.txt"
+          criterion=panel-business-flow
+          timeout --kill-after=5s 520s docker run --rm --pull=never --platform linux/amd64 \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=256m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$WORK/bin,dst=/suite,readonly" --workdir /tmp "$RUNTIME" \
+            python3 -I -B /suite/panel_cli_e2e.py /suite/upstream /suite/candidate /suite/panel \
+            2>/dev/null | tee "$report"
+          grep -Fxq 'stage=run result=PASS criterion=selected-matrix' "$report"
+
+      - name: Check update installation and rollback on disposable executables
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.family == 'all' || inputs.family == 'update') }}
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          timeout --kill-after=3s 120s docker run --rm --pull=never --platform linux/amd64 \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777' --pids-limit 128 \
+            --mount "type=bind,src=$WORK/bin,dst=/suite,readonly" --workdir /tmp "$RUNTIME" \
+            python3 -I -B /suite/update_cli_e2e.py /suite/candidate | tee "$WORK/results/update.txt"
+
+      - name: Exercise source binding and TUN routing in private Linux namespaces
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.family == 'all' || inputs.family == 'bind' || inputs.family == 'tun') }}
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+          FAMILY: ${{ inputs.family }}
+        run: |
+          set -euo pipefail
+          umask 077
+          parent_ns=$(readlink /proc/self/ns/net)
+          timeout --kill-after=4s 150s sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            unshare --net --mount --pid --fork --kill-child --mount-proc -- \
+            /usr/bin/python3 -I -B "$WORK/bin/tun_cli_e2e.py" "$WORK/bin/candidate" "$parent_ns" "$FAMILY" \
+            2>/dev/null | tee "$WORK/results/tun.txt"
+          grep -Fxq 'stage=run result=PASS criterion=selected-matrix' "$WORK/results/tun.txt"
+
+      - name: Summarize acceptance
+        if: ${{ always() && steps.prepare.outputs.work != '' }}
+        env:
+          WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n\n' '### Proxy CLI interop v15.2'
+            printf '%s\n' '```text'
+            for name in provenance prepare update transport jumper forward dns rhttp sps lifecycle callbacks cluster panel redir tun p2p mux multi; do
+              if [[ -f "$WORK/results/$name.txt" ]]; then cat "$WORK/results/$name.txt"; fi
+            done
+            printf '%s\n' '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain sanitized results
+        if: ${{ always() && steps.prepare.outputs.work != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tunnel-v152-interop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.prepare.outputs.work }}/results/*.txt
+          if-no-files-found: warn

@@ -1,0 +1,78 @@
+# GoProxy v15.2 兼容实现
+
+本项目以 GoProxy v15.2 免费版和中文手册为兼容目标。命令、配置示例和参数说明见[原项目中文手册](readme-original-project-cn.md)。`--luminati` 已延期。
+
+## SOCKS5 UDP
+
+从发行包运行下面的命令，可以让多个 SOCKS5 会话共享一个由系统分配的 UDP 中继端口。客户端通过 `UDP ASSOCIATE` 取得中继的 IP 和端口。
+
+```sh
+./proxy socks -p 127.0.0.1:38080 --udp --udp-port 0 --bind-listen
+```
+
+省略 `--udp-port` 时，每次握手单独分配 UDP 套接字。`sps` 的 SOCKS5 入口也支持这两种方式。`--bind-listen` 使用控制连接的入口 IP 作为出口，`--bind-ip` 可以按入口端口另设出口。
+
+共享端口能取得数据报目的地址时，中继用握手公布的入口 IP 和客户端地址共同匹配会话。同一客户端端口可以同时访问两个不同入口。若同一入口上的一个数据报可能属于多个会话，中继会丢弃该包。流量上报的 `server_addr` 记录收到该包的 UDP 地址。
+
+## 自定义 DNS
+
+`proxy dns --default system -p 127.0.0.1:5353` 在同一地址和端口接受 UDP 和 TCP 查询。使用 `-p 127.0.0.1:0` 时，两种传输共享系统分配的端口。TCP 客户端可以复用连接。两种入口使用相同的 `--ip-allow`、`--ip-deny`、hosts、转发规则和缓存。启动时需要两个协议的端口都可用。
+
+HTTP、SOCKS5 和 SPS 直连 TCP 目标时，向 `--dns-address` 并行查询 A 和 AAAA。一族查询超时，只要另一族已返回与出口匹配的地址，代理就用这个地址拨号。若查询失败、应答只有 CNAME，或返回的地址都与指定出口的地址族不符，代理会把原域名和端口交给系统拨号。因此系统 DNS 也可能收到该域名。使用指定解析器返回的 IP 拨号失败时，连接错误直接返回。`--dns-ttl` 控制指定解析器的缓存。
+
+同一域名的缓存过期后，多个连接可能同时刷新。一个刷新收到空答，另一个刷新取得有效地址时，本项目保留有效地址供当前和后续连接使用。
+
+`--dns-interface` 需要同时指定 `--dns-address`。Linux 会尝试把查询套接字绑定到指定网卡。绑定失败时，仍按系统路由访问配置的解析器。macOS 使用系统路由。HTTP 和 SOCKS5 的智能路由会在首次登记目标时保存探测地址，后续 TCP 探测直接连接这个地址。
+
+配置多个上级时，`http` 的普通 TCP 心跳通过系统 DNS 解析上级地址。`socks` 和 `sps` 的普通心跳使用 `--dns-address` 指定的解析器，查询失败或没有可用地址会使该轮探测失败。这些心跳直接连接上级。业务请求仍使用配置的跳板、出口和解析器。显式使用 QUIC 的上级通过 QUIC 探测。
+
+## 认证 API 的每秒连接数
+
+`userqps` 和 `ipqps` 分别按用户名和来源 IP 计数。请求进入对应的限额检查时，只要该限额大于零，就会占用当秒的一个序号，包括因这项限额而被拒的请求。假设同一 IP 在一秒内发起三条新连接，API 依次返回 `ipqps=1`、`1`、`2`，则只有第一条通过。第三条的序号已经是 3。下一秒重新计数。匿名 TCP 连接只检查 `ipqps`。
+
+## 并发连接数
+
+中文手册同时描述免费版和商业版。v15.2 免费版的 `http` 命令没有注册 `--auth-file`、`--ip-limit`、`--auth-url` 和 `--max-conns`。本项目按手册提供这四个选项。
+
+`http`、`socks` 和 `sps` 先认证，再依次查找用户文件、IP 文件、API `userconns`、API `ipconns` 中适用于这条连接的正数额度。都没有时才使用 `--max-conns`。例如全局上限为 2、用户文件给某用户 3 个名额时，该用户可保持 3 条连接。这些连接仍计入服务总数。其他没有独立额度的用户，要等服务中的连接数降到 2 以下才能建立新连接。`--max-conns-rate` 单独控制每秒接受的新连接数。
+
+`socks` 和 `sps` 将已建立的 SOCKS5 `UDP ASSOCIATE` 按一条 TCP 控制连接计数。即使建立时 API 没有给出身份额度，之后为同一用户或 IP 下发 `userconns` 或 `ipconns` 时，也会计入仍然存活的关联。控制连接结束即释放名额。手册未规定这项追溯行为，本实现沿用 TCP 隧道的规则。
+
+## 上级和跳板
+
+`proxy http` 使用 `-P` 设置上级时需要显式指定 `-T`。例如 `./proxy http -p 127.0.0.1:38080 -T tcp -P 127.0.0.1:38081`。HTTP 的 `--jumper` 接受 `-T tcp`、`tls`、`ws` 和 `wss`，单独配置跳板时也需要指定类型。
+
+`sps` 配置 `--jumper` 时，会在监听前逐个检查 `-P` 的实际传输类型。以 HTTP 上级为例，`httptcps://127.0.0.1:38081` 选择 TCPS，启动时会拒绝这个跳板组合。URL 加上 `?parent-type=tcp` 就会改用普通 TCP，可以连接接受普通 TCP 的上级。只写地址和端口时沿用 `-T`。
+
+## TCPS
+
+`http`、`socks`、`sps` 和 `tcp` 可以分别用 `-t tcps` 接受加密 TCP 连接，用 `-T tcps` 连接上级。以下命令在两个终端运行，`TCPS_PASSWORD` 设置为相同的非空值。客户端使用 `127.0.0.1:38080` 作为 HTTP 代理。
+
+```sh
+./proxy http -p 127.0.0.1:38081 -t tcps --local-tcps-method aes-128-ctr --local-tcps-password "${TCPS_PASSWORD:?}"
+./proxy http -p 127.0.0.1:38080 --always -P 127.0.0.1:38081 -T tcps --parent-tcps-method aes-128-ctr --parent-tcps-password "${TCPS_PASSWORD:?}"
+```
+
+`http`、`socks` 和 `sps` 的 `-w/-W` 分别设置本地和上级 TCPS 口令。`tcp` 命令按每一端的传输类型解释短参数。
+
+| `tcp` 的参数 | 本地端 `-t tcp` 或上级端 `-T tcp` | 对应端使用 `tcps` |
+| --- | --- | --- |
+| `-z` 本地、`-Z` 上级 | 附加加密的密钥 | TCPS 口令 |
+| `-m` 本地、`-M` 上级 | 开启压缩 | 指定 TCPS 算法，需要算法名 |
+
+例如，已有客户端使用普通 TCP 加附加加密，而 `127.0.0.1:38081` 已升级为 TCPS，转发端可以这样启动。
+
+```sh
+./proxy tcp -p 127.0.0.1:38080 -t tcp -z="${LOCAL_KEY:?}" \
+  -P 127.0.0.1:38081 -T tcps -M aes-128-ctr -Z="${PARENT_PASSWORD:?}"
+```
+
+`--local-encrypt`、`--parent-encrypt` 始终指定附加加密，`--local-compress`、`--parent-compress` 始终控制压缩。口令形似命令行选项时，用 `=` 连接参数名和值。TCPS 使用 v15.2 的旧式流加密和公开的默认口令。需要证书认证的连接可以选择 `tls`。
+
+## P2P 混用
+
+本项目的 server 连接 v15.2 原版 client 时，复用的数据流按领取顺序分配。假设目标 A 已收到请求但仍未回包，此时 server 无法从原版协议确认 A 是否已领取这条流。如果目标 B 也有请求，使用自动 `server-id` 的多路由配置可能会为 B 另做一次发现。与原版混用时，双目标流量能否始终只做一次发现仍待实测。
+
+## 程序更新
+
+托管构建把发布仓库写入程序。`proxy update` 在已安装最新版时跳过下载，`proxy update -f` 强制重装。更新使用发布记录中的平台文件名和 SHA-256。对于上游 v15.2 免费版的 Linux ARM64，缺少通用包名时使用 `proxy-linux-arm64-v8.tar.gz`。其他发布仓库使用自己的平台包。`UPDATE_MIRROR=false` 可指定直接从 GitHub 下载。

@@ -1,0 +1,11 @@
+This directory contains the runtime sources and module metadata of
+github.com/xtaci/kcp-go/v5 v5.7.11 at commit
+1685f92c0d6edfc0c22b069164147d4745f47bf2.
+The upstream Go module checksum is
+h1:E1vsD5bHxnTK4ywqS0GZbp2rh6jdZnYHSoZ7ZgPRBsc=.
+
+The local change in sess.go restores the 1500-byte UDP payload ceiling used
+by the GoProxy v15.2 peer. The upstream receive buffers and the transmit MTU
+both use this constant. The default proxy MTU remains 1350.
+
+Licenses are included in LICENSE, internal/cmsg/LICENSE and internal/lib/LICENSE.
