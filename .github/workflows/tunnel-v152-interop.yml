@@ -9,6 +9,12 @@ on:
         type: choice
         options: [all, update, transport, jumper, forward, dns, rhttp, sps, lifecycle, callbacks, cluster, panel, bind, tun, redir, p2p, both, mux, multi]
         default: all
+      scope:
+        description: Supported functionality or strict vendor interoperability probes
+        required: true
+        type: choice
+        options: [supported, vendor]
+        default: supported
       udp:
         description: Include UDP routing, independent sources and empty datagrams
         type: boolean
@@ -148,6 +154,7 @@ jobs:
         id: prepare
         env:
           NAMESPACE_ONLY: ${{ inputs.family == 'bind' || inputs.family == 'tun' }}
+          SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
           umask 077
@@ -155,6 +162,10 @@ jobs:
           printf 'work=%s\n' "$work" >> "$GITHUB_OUTPUT"
           mkdir -m 0755 "$work/bin"
           mkdir -m 0700 "$work/results"
+          case "$SCOPE" in
+            supported|vendor) ;;
+            *) printf '%s\n' 'stage=setup result=FAIL criterion=scope-input'; exit 2 ;;
+          esac
           criterion=official-https-download
           trap 'printf "stage=prepare result=FAIL criterion=%s\n" "$criterion" | tee -a "$work/results/prepare.txt"' ERR
           if [[ "$NAMESPACE_ONLY" != true ]]; then
@@ -187,6 +198,7 @@ jobs:
           {
             printf 'repository=%s\ncommit=%s\nrun=%s\nattempt=%s\n' \
               "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'scope=%s\nstandalone_suites=independent-functional-criteria\n' "$SCOPE"
             if [[ "$NAMESPACE_ONLY" != true ]]; then
               printf 'release=v15.2-free-linux-amd64\narchive_sha256=%s\nupstream_sha256=%s\nruntime=%s\n' \
                 "$ARCHIVE_SHA256" "$BINARY_SHA256" "$RUNTIME"
@@ -205,6 +217,7 @@ jobs:
           FAMILY: ${{ inputs.family }}
           WITH_UDP: ${{ inputs.udp }}
           PLAIN_ONLY: ${{ inputs.plain_only }}
+          SCOPE: ${{ inputs.scope }}
         run: |
           set -euo pipefail
           umask 077
@@ -215,6 +228,10 @@ jobs:
             *) printf '%s\n' 'stage=setup result=FAIL criterion=family-input'; exit 2 ;;
           esac
           extra=()
+          case "$SCOPE" in
+            supported|vendor) extra+=(--scope "$SCOPE") ;;
+            *) printf '%s\n' 'stage=setup result=FAIL criterion=scope-input'; exit 2 ;;
+          esac
           if [[ "$WITH_UDP" == true ]]; then extra+=(--udp); fi
           if [[ "$PLAIN_ONLY" == true ]]; then extra+=(--plain-only); fi
           printf 'family=%s\nudp=%s\nplain_only=%s\n' "$FAMILY" "$WITH_UDP" "$PLAIN_ONLY" >> "$WORK/results/provenance.txt"
@@ -300,7 +317,7 @@ jobs:
               esac
               printf 'stage=container result=FAIL criterion=%s\n' "$reason" >> "$output"
               result=1
-            elif ! grep -Fxq 'stage=run result=PASS criterion=selected-matrix' "$output"; then
+            elif ! grep -Fxq "stage=run result=PASS criterion=$SCOPE-matrix" "$output"; then
               printf '%s\n' 'stage=container result=FAIL criterion=missing-final-verdict' >> "$output"
               result=1
             fi
@@ -375,7 +392,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf '%s\n\n' '### Proxy CLI interop v15.2'
+            printf '%s\n\n' '### Proxy CLI v15.2 acceptance (scope recorded in provenance)'
             printf '%s\n' '```text'
             for name in provenance prepare update transport jumper forward dns rhttp sps lifecycle callbacks cluster panel redir tun p2p mux multi; do
               if [[ -f "$WORK/results/$name.txt" ]]; then cat "$WORK/results/$name.txt"; fi

@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -523,7 +524,7 @@ func (s *Service) serveRequest(ctx context.Context, conn net.Conn, br *bufio.Rea
 	defer unregisterControl()
 
 	if req.Method == http.MethodConnect {
-		s.handleConnect(ctx, conn, host, user, policy)
+		s.handleConnect(ctx, conn, host, user, policy, timeout)
 	} else {
 		s.handleHTTP(ctx, conn, br, req, host, user, policy)
 	}
@@ -608,10 +609,23 @@ func (s *Service) handleTransparentTLS(ctx context.Context, client net.Conn, hos
 	traffic.Finish(up + down)
 }
 
-func (s *Service) handleConnect(ctx context.Context, client net.Conn, host, user string, policy auth.Result) {
+func (s *Service) handleConnect(ctx context.Context, client net.Conn, host, user string, policy auth.Result, timeout time.Duration) {
 	target, err := s.dialRequest(ctx, client, host, policy, false)
+	_, http2 := client.(*transport.HTTP2ProxyConn)
+	if !http2 && errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+		// The v15.2 HTTP/1 entry retries before sending a CONNECT status.
+		// An HTTP/2 handler must send an explicit error before its stream closes.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(min(time.Second, timeout)):
+		}
+		target, err = s.dialRequest(ctx, client, host, policy, false)
+	}
 	if err != nil {
-		_ = utils.WriteProxyStatus(client, http.StatusBadGateway)
+		if http2 || !errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+			_ = utils.WriteProxyStatus(client, http.StatusBadGateway)
+		}
 		utils.Warn("http CONNECT dial %s: %v", host, err)
 		return
 	}

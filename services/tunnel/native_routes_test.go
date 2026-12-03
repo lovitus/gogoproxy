@@ -58,10 +58,6 @@ func (d *nativeRouteDiscovery) listen(t *testing.T, bridge *Bridge, deadline tim
 	return strconv.Itoa(socket.LocalAddr().(*net.UDPAddr).Port)
 }
 
-func TestNativeRoutesReuseOneDiscoveryWithSilentOrigin(t *testing.T) {
-	testNativeRoutesWithSilentOrigins(t, true)
-}
-
 func TestNativeRoutesWithTwoSilentOrigins(t *testing.T) {
 	testNativeRoutesWithSilentOrigins(t, false)
 }

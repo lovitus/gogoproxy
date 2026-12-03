@@ -48,6 +48,7 @@ package kcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -171,8 +172,9 @@ type (
 		dup                         atomic.Int64           // duplicate UDP packets (testing only)
 
 		// notifications
-		readEvent  chan struct{} // notify Read() can be called without blocking
-		writeEvent chan struct{} // notify Write() can be called without blocking
+		readEvent   chan struct{} // notify Read() can be called without blocking
+		writeEvent  chan struct{} // notify Write() can be called without blocking
+		sendDrained chan struct{} // protected by mutex, allocated only for a delivery waiter
 
 		// socket error handling
 		readError, writeError     atomic.Pointer[error]
@@ -543,6 +545,33 @@ func (s *UDPSession) WriteBuffers(v [][]byte) (n int, err error) {
 
 // Write implements net.Conn
 func (s *UDPSession) Write(b []byte) (n int, err error) { return s.WriteBuffers([][]byte{b}) }
+
+// WaitForDelivery waits until the peer has acknowledged all queued data.
+// Call after the final Write. Close still aborts promptly for other callers.
+func (s *UDPSession) WaitForDelivery(ctx context.Context) error {
+	s.mutex.Lock()
+	if s.kcp.WaitSnd() == 0 {
+		s.mutex.Unlock()
+		return nil
+	}
+	if s.sendDrained == nil {
+		s.sendDrained = make(chan struct{})
+	}
+	done := s.sendDrained
+	s.mutex.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.shutdown:
+		return io.ErrClosedPipe
+	case <-s.readErrorCh:
+		return *s.readError.Load()
+	case <-s.writeErrorCh:
+		return *s.writeError.Load()
+	}
+}
 
 // writeWait paces outgoing bytes against the configured rate bucket.
 // The data is already in KCP and accounted for when this runs; only the
@@ -1342,7 +1371,12 @@ func (s *UDPSession) kcpInput(data []byte) {
 	if s.kcp.PeekSize() > 0 {
 		s.notifyReadEvent()
 	}
-	if s.kcp.WaitSnd() < int(s.kcp.snd_wnd) {
+	pending := s.kcp.WaitSnd()
+	if pending == 0 && s.sendDrained != nil {
+		close(s.sendDrained)
+		s.sendDrained = nil
+	}
+	if pending < int(s.kcp.snd_wnd) {
 		s.notifyWriteEvent()
 	}
 }
