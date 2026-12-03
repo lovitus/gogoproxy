@@ -1,0 +1,2911 @@
+--- a/README.md
++++ b/README.md
+@@ -18,61 +18,8 @@
+ 
+ `proxy dns --default system -p 127.0.0.1:5353` 在同一地址和端口接受 UDP 和 TCP 查询。使用 `-p 127.0.0.1:0` 时，两种传输共享系统分配的端口。TCP 客户端可以复用连接。两种入口使用相同的 `--ip-allow`、`--ip-deny`、hosts、转发规则和缓存。启动时需要两个协议的端口都可用。
+ 
+-HTTP、SOCKS5 和 SPS 直连 TCP 目标时，向 `--dns-address` 并行查询 A 和 AAAA。一族查询超时，只要另一族已返回与出口匹配的地址，代理就用这个地址拨号。若查询失败、应答只有 CNAME，或返回的地址都与指定出口的地址族不符，代理会把原域名和端口交给系统拨号。因此系统 DNS 也可能收到该域名。使用指定解析器返回的 IP 拨号失败时，连接错误直接返回。`--dns-ttl` 控制指定解析器的缓存。
++HTTP、SOCKS5 和 SPS 的 `--dns-address` 指定目标域名的解析服务器。在直接拨号时，若冷缓存下的 A 和 AAAA 应答都只有 CNAME，且同一应答里没有可用地址，本实现会返回解析错误。该路径保留指定解析器的范围，不再把原始别名送往系统 DNS。这个细节会影响与 v15.2 免费版的行为对照。
+ 
+-同一域名的缓存过期后，多个连接可能同时刷新。一个刷新收到空答，另一个刷新取得有效地址时，本项目保留有效地址供当前和后续连接使用。
+-
+-`--dns-interface` 需要同时指定 `--dns-address`。Linux 会尝试把查询套接字绑定到指定网卡。绑定失败时，仍按系统路由访问配置的解析器。macOS 使用系统路由。HTTP 和 SOCKS5 的智能路由会在首次登记目标时保存探测地址，后续 TCP 探测直接连接这个地址。
+-
+-配置多个上级时，`http` 的普通 TCP 心跳通过系统 DNS 解析上级地址。`socks` 和 `sps` 的普通心跳使用 `--dns-address` 指定的解析器，查询失败或没有可用地址会使该轮探测失败。这些心跳直接连接上级。业务请求仍使用配置的跳板、出口和解析器。显式使用 QUIC 的上级通过 QUIC 探测。
+-
+-## 认证 API 的每秒连接数
+-
+-`userqps` 和 `ipqps` 分别按用户名和来源 IP 计数。请求进入对应的限额检查时，只要该限额大于零，就会占用当秒的一个序号，包括因这项限额而被拒的请求。假设同一 IP 在一秒内发起三条新连接，API 依次返回 `ipqps=1`、`1`、`2`，则只有第一条通过。第三条的序号已经是 3。下一秒重新计数。匿名 TCP 连接只检查 `ipqps`。
+-
+-## 并发连接数
+-
+-中文手册同时描述免费版和商业版。v15.2 免费版的 `http` 命令没有注册 `--auth-file`、`--ip-limit`、`--auth-url` 和 `--max-conns`。本项目按手册提供这四个选项。
+-
+-`http`、`socks` 和 `sps` 先认证，再依次查找用户文件、IP 文件、API `userconns`、API `ipconns` 中适用于这条连接的正数额度。都没有时才使用 `--max-conns`。例如全局上限为 2、用户文件给某用户 3 个名额时，该用户可保持 3 条连接。这些连接仍计入服务总数。其他没有独立额度的用户，要等服务中的连接数降到 2 以下才能建立新连接。`--max-conns-rate` 单独控制每秒接受的新连接数。
+-
+-`socks` 和 `sps` 将已建立的 SOCKS5 `UDP ASSOCIATE` 按一条 TCP 控制连接计数。即使建立时 API 没有给出身份额度，之后为同一用户或 IP 下发 `userconns` 或 `ipconns` 时，也会计入仍然存活的关联。控制连接结束即释放名额。手册未规定这项追溯行为，本实现沿用 TCP 隧道的规则。
+-
+-## 上级和跳板
+-
+-`proxy http` 使用 `-P` 设置上级时需要显式指定 `-T`。例如 `./proxy http -p 127.0.0.1:38080 -T tcp -P 127.0.0.1:38081`。HTTP 的 `--jumper` 接受 `-T tcp`、`tls`、`ws` 和 `wss`，单独配置跳板时也需要指定类型。
+-
+-`sps` 配置 `--jumper` 时，会在监听前逐个检查 `-P` 的实际传输类型。以 HTTP 上级为例，`httptcps://127.0.0.1:38081` 选择 TCPS，启动时会拒绝这个跳板组合。URL 加上 `?parent-type=tcp` 就会改用普通 TCP，可以连接接受普通 TCP 的上级。只写地址和端口时沿用 `-T`。
+-
+-## TCPS
+-
+-`http`、`socks`、`sps` 和 `tcp` 可以分别用 `-t tcps` 接受加密 TCP 连接，用 `-T tcps` 连接上级。以下命令在两个终端运行，`TCPS_PASSWORD` 设置为相同的非空值。客户端使用 `127.0.0.1:38080` 作为 HTTP 代理。
+-
+-```sh
+-./proxy http -p 127.0.0.1:38081 -t tcps --local-tcps-method aes-128-ctr --local-tcps-password "${TCPS_PASSWORD:?}"
+-./proxy http -p 127.0.0.1:38080 --always -P 127.0.0.1:38081 -T tcps --parent-tcps-method aes-128-ctr --parent-tcps-password "${TCPS_PASSWORD:?}"
+-```
+-
+-`http`、`socks` 和 `sps` 的 `-w/-W` 分别设置本地和上级 TCPS 口令。`tcp` 命令按每一端的传输类型解释短参数。
+-
+-| `tcp` 的参数 | 本地端 `-t tcp` 或上级端 `-T tcp` | 对应端使用 `tcps` |
+-| --- | --- | --- |
+-| `-z` 本地、`-Z` 上级 | 附加加密的密钥 | TCPS 口令 |
+-| `-m` 本地、`-M` 上级 | 开启压缩 | 指定 TCPS 算法，需要算法名 |
+-
+-例如，已有客户端使用普通 TCP 加附加加密，而 `127.0.0.1:38081` 已升级为 TCPS，转发端可以这样启动。
+-
+-```sh
+-./proxy tcp -p 127.0.0.1:38080 -t tcp -z="${LOCAL_KEY:?}" \
+-  -P 127.0.0.1:38081 -T tcps -M aes-128-ctr -Z="${PARENT_PASSWORD:?}"
+-```
+-
+-`--local-encrypt`、`--parent-encrypt` 始终指定附加加密，`--local-compress`、`--parent-compress` 始终控制压缩。口令形似命令行选项时，用 `=` 连接参数名和值。TCPS 使用 v15.2 的旧式流加密和公开的默认口令。需要证书认证的连接可以选择 `tls`。
+-
+-## P2P 混用
+-
+-本项目的 server 连接 v15.2 原版 client 时，复用的数据流按领取顺序分配。假设目标 A 已收到请求但仍未回包，此时 server 无法从原版协议确认 A 是否已领取这条流。如果目标 B 也有请求，使用自动 `server-id` 的多路由配置可能会为 B 另做一次发现。与原版混用时，双目标流量能否始终只做一次发现仍待实测。
+-
+ ## 程序更新
+ 
+ 托管构建把发布仓库写入程序。`proxy update` 在已安装最新版时跳过下载，`proxy update -f` 强制重装。更新使用发布记录中的平台文件名和 SHA-256。对于上游 v15.2 免费版的 Linux ARM64，缺少通用包名时使用 `proxy-linux-arm64-v8.tar.gz`。其他发布仓库使用自己的平台包。`UPDATE_MIRROR=false` 可指定直接从 GitHub 下载。
+--- a/auth/auth.go
++++ b/auth/auth.go
+@@ -247,8 +247,7 @@
+ 	return sync.OnceFunc(k.release), true
+ }
+ 
+-// TrackEstablishedTCP counts a TCP tunnel or an established SOCKS UDP control
+-// connection under its user and IP.
++// TrackEstablishedTCP counts a forwarded TCP connection under its user and IP.
+ // Admission already holds the slots with positive limits. The remaining slots
+ // must also be visible if a later connection selects a different or tighter limit.
+ func TrackEstablishedTCP(user, clientAddr string, policy Result, users, ips *UserConnLimiter) (release func()) {
+@@ -283,25 +282,6 @@
+ 	limiter *UserConnLimiter
+ 	held    bool
+ 	ordinal int64 // One-based QPS position in the second when this key was charged.
+-}
+-
+-// TCPQuota omits per-user QPS for an anonymous TCP admission. The caller keeps
+-// the original approval in case the SOCKS client requests a UDP association.
+-func (r Result) TCPQuota(user string) Result {
+-	if user == "" {
+-		r.UserQPS = 0
+-	}
+-	return r
+-}
+-
+-// AcquireServiceConn applies the global limit only when no identity limit
+-// governs this connection. Release the service slot when forwarding ends.
+-func (r Result) AcquireServiceConn(user string, limiter *utils.ConcurrentLimiter) bool {
+-	if (user != "" && r.UserConns > 0) || r.IPConns > 0 {
+-		limiter.Track()
+-		return true
+-	}
+-	return limiter.TryAcquire()
+ }
+ 
+ // AcquireConnQuota applies the first approval to the service's shared counters.
+@@ -312,14 +292,6 @@
+ 		rate: rate,
+ 	}
+ 	return q, q.Apply(policy)
+-}
+-
+-// ApplyUDP charges a deferred anonymous user once, subject to both approvals.
+-func (q *ConnQuota) ApplyUDP(policy Result, greetingUserQPS int64) bool {
+-	if q.user.key == "" {
+-		policy.UserQPS = stricterPositive(greetingUserQPS, policy.UserQPS)
+-	}
+-	return q.Apply(policy)
+ }
+ 
+ // Apply enforces the positive limits in this approval, retaining any slots
+--- a/cmd/helpers.go
++++ b/cmd/helpers.go
+@@ -7,7 +7,6 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/spf13/cobra"
+ 	"github.com/spf13/pflag"
+ 	"goproxy/transport"
+ 	"goproxy/utils"
+@@ -16,7 +15,6 @@
+ const defaultKCPKey = "secrect"
+ const jumperHelp = "proxy for tcp, tls, ws, wss, h2 or h2c parents (http://, https://, socks5://, socks5s://, ss://)"
+ const udpJumperHelp = jumperHelp + ". UDP forwarding requires a SOCKS5 UDP relay or Shadowsocks UDP."
+-const localBindIPsHelp = "additional local IP for TCP proxy-loop detection, e.g. a public NAT address (repeatable)"
+ 
+ func addOutboundDNSFlags(f *pflag.FlagSet) {
+ 	f.StringSliceP("dns-address", "q", nil, "custom DNS server address(es) for outbound dialing")
+@@ -39,35 +37,9 @@
+ 	for _, side := range sides {
+ 		f.String(side+"-ws-method", transport.DefaultWSMethod, side+" WebSocket cipher method")
+ 		f.String(side+"-ws-password", transport.DefaultWSPassword, side+" WebSocket cipher password")
+-	}
+-}
+-
+-func addTCPSFlags(f *pflag.FlagSet, tcpForward bool) {
+-	localMethod, parentMethod, localPassword, parentPassword := "", "", "w", "W"
+-	if tcpForward {
+-		localMethod, parentMethod, localPassword, parentPassword = "m", "M", "z", "Z"
+-	}
+-	f.StringP("local-tcps-method", localMethod, transport.DefaultWSMethod, "local TCPS cipher method")
+-	f.StringP("parent-tcps-method", parentMethod, transport.DefaultWSMethod, "parent TCPS cipher method")
+-	f.StringP("local-tcps-password", localPassword, transport.DefaultWSPassword, "local TCPS cipher password")
+-	f.StringP("parent-tcps-password", parentPassword, transport.DefaultWSPassword, "parent TCPS cipher password")
+-}
+-
+-func tcpsCipherFlags(f *pflag.FlagSet, side string) utils.StreamCipherConfig {
+-	return utils.StreamCipherConfig{
+-		Method: mustStr(f, side+"-tcps-method"), Password: mustStr(f, side+"-tcps-password"),
+ 	}
+ }
+ 
+-func validateTCPSFlags(cmd *cobra.Command, _ []string) error {
+-	for _, name := range []string{"local-tcps-method", "local-tcps-password", "parent-tcps-method", "parent-tcps-password"} {
+-		if cmd.Flags().Changed(name) && mustStr(cmd.Flags(), name) == "" {
+-			return fmt.Errorf("--%s requires a nonempty value", name)
+-		}
+-	}
+-	return nil
+-}
+-
+ func wsCipherFlags(f *pflag.FlagSet, side string) utils.WSCipherConfig {
+ 	return utils.WSCipherConfig{
+ 		Method: mustStr(f, side+"-ws-method"), Password: mustStr(f, side+"-ws-password"),
+--- a/cmd/http.go
++++ b/cmd/http.go
+@@ -1,7 +1,6 @@
+ package cmd
+ 
+ import (
+-	"errors"
+ 	"os"
+ 	"time"
+ 
+@@ -17,11 +16,11 @@
+ 
+ 	f := httpCmd.Flags()
+ 	f.StringSliceP("local", "p", []string{":33080"}, "local listen address(es)")
+-	f.StringP("local-type", "t", "tcp", "local transport: tcp|tcps|tls|kcp|ws|wss|h2|h2c|quic")
++	f.StringP("local-type", "t", "tcp", "local transport: tcp|tls|kcp|ws|wss|h2|h2c|quic")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS certificate file")
+ 	f.StringP("key", "K", "proxy.key", "TLS key file")
+ 	f.StringArrayP("parent", "P", nil, "parent proxy address (repeatable)")
+-	f.StringP("parent-type", "T", "", "parent transport (required with -P or --jumper): tcp|tcps|tls|kcp|ssh|ws|wss|h2|h2c|quic")
++	f.StringP("parent-type", "T", "tcp", "parent transport: tcp|tls|kcp|ssh|ws|wss|h2|h2c|quic")
+ 	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
+ 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
+ 	f.BoolP("always", "", false, "always use parent proxy")
+@@ -31,8 +30,7 @@
+ 	f.StringP("stop", "", "", "domain deny-list file")
+ 	f.StringP("only", "", "", "domain allow-list file")
+ 	f.StringP("stop-port", "", "", "port deny-list file")
+-	f.StringArrayP("local-bind-ips", "g", nil, localBindIPsHelp)
+-	f.String("gateway", "", "public gateway host(s) that bypass parents on non-listening ports")
++	f.StringP("gateway", "g", "", "public gateway IP(s) that should bypass parents to prevent proxy loops")
+ 	f.StringArrayP("auth", "a", nil, "basic auth user:pass (repeatable)")
+ 	f.StringP("auth-file", "F", "", "auth file, one user:pass per line")
+ 	f.StringP("auth-url", "", "", "API auth URL")
+@@ -40,7 +38,7 @@
+ 	f.BoolP("auth-nouser", "", false, "allow empty credentials while still calling auth API")
+ 	durationSecondsFlag(f, "auth-cache", 0, "successful auth cache duration (bare values are seconds)")
+ 	durationSecondsFlag(f, "auth-fail-cache", 0, "failed auth cache duration (bare values are seconds)")
+-	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit for requests without a user or IP quota (0=unlimited)")
++	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit, applied before user and IP quotas (0=unlimited)")
+ 	f.Int64P("max-conns-rate", "", 20, "max accepted connections per second (0=unlimited)")
+ 	f.StringP("rate-limit", "r", "0", "per-conn rate limit bytes/sec, supports K/M/G suffix (0=unlimited)")
+ 	f.StringP("limit", "l", "", "alias for --rate-limit")
+@@ -65,7 +63,6 @@
+ 	f.StringP("kcp-key", "", defaultKCPKey, "KCP encryption key")
+ 	addKCPTuningFlags(f)
+ 	addWSCipherFlags(f, "local", "parent")
+-	addTCPSFlags(f, false)
+ 	f.StringP("ip-allow", "", "", "IP allow-list file")
+ 	f.StringP("ip-deny", "", "", "IP deny-list file")
+ 	f.StringP("ip-limit", "", "", "IP policy file: ip:conns:rate:upstream")
+@@ -84,34 +81,18 @@
+ 	f.BoolP("bind-listen", "", false, "bind outbound connection to the listener IP when possible")
+ 	f.StringArrayP("bind-ip", "", nil, "bind outbound IP rule ip:listen_port or ip:* (repeatable)")
+ 	durationSecondsFlag(f, "bind-refresh", 5*time.Second, "local interface refresh interval (bare values are seconds)")
+-	f.StringP("jumper", "J", "", "proxy for tcp, tls, ws or wss parents (http://, https://, socks5://, socks5s://, ss://)")
++	f.StringP("jumper", "J", "", jumperHelp)
+ 	f.StringP("geoip", "", "", "MaxMind MMDB file for GeoIP routing")
+ 	f.StringP("geosite", "", "", "GeoSite domain list file for routing")
+ 	f.StringP("geo-country", "", "", "ISO country code: route matching destinations via parent (e.g. CN)")
+ }
+ 
+ var httpCmd = &cobra.Command{
+-	PreRunE: validateTCPSFlags,
+-	Use:     "http",
+-	Short:   "HTTP/HTTPS proxy",
+-	Args:    cobra.NoArgs,
++	Use:   "http",
++	Short: "HTTP/HTTPS proxy",
++	Args:  cobra.NoArgs,
+ 	RunE: func(cmd *cobra.Command, args []string) error {
+ 		f := cmd.Flags()
+-		parents := mustStringSlice(f, "parent")
+-		if len(parents) == 1 && parents[0] == "" {
+-			parents = nil
+-		}
+-		parentType := mustStr(f, "parent-type")
+-		if len(parents) != 0 && parentType == "" {
+-			return errors.New("parent type unkown,use -T <tls|tcp|ssh|kcp|ws|wss|tcps>")
+-		}
+-		if mustStr(f, "jumper") != "" {
+-			switch parentType {
+-			case "tls", "tcp", "ws", "wss":
+-			default:
+-				return errors.New("jumper only worked of -T with tls | tcp | ws | wss")
+-			}
+-		}
+ 
+ 		daemon, _ := f.GetBool("daemon")
+ 		forever, _ := f.GetBool("forever")
+@@ -129,6 +110,7 @@
+ 		if err != nil {
+ 			return err
+ 		}
++		parents := mustStringSlice(f, "parent")
+ 		authPairs := mustStringSlice(f, "auth")
+ 		timeout, _ := f.GetDuration("timeout")
+ 		maxConns, _ := f.GetInt64("max-conns")
+@@ -156,14 +138,12 @@
+ 			LocalTLSSingle:   mustBool(f, "local-tls-single"),
+ 			LocalWS:          wsCipherFlags(f, "local"),
+ 			ParentWS:         wsCipherFlags(f, "parent"),
+-			LocalTCPS:        tcpsCipherFlags(f, "local"),
+-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
+ 			CertFile:         mustStr(f, "cert"),
+ 			KeyFile:          mustStr(f, "key"),
+ 			CertBytes:        certBytes,
+ 			KeyBytes:         keyBytes,
+ 			ParentAddrs:      parents,
+-			ParentType:       parentType,
++			ParentType:       mustStr(f, "parent-type"),
+ 			ParentTLSSingle:  mustBool(f, "parent-tls-single"),
+ 			Always:           mustBool(f, "always"),
+ 			Intelligent:      mustStr(f, "intelligent"),
+@@ -174,7 +154,6 @@
+ 			StopFile:         mustStr(f, "stop"),
+ 			OnlyFile:         mustStr(f, "only"),
+ 			StopPortFile:     mustStr(f, "stop-port"),
+-			LocalBindIPs:     mustStringSlice(f, "local-bind-ips"),
+ 			GatewayIP:        mustStr(f, "gateway"),
+ 			AuthFile:         mustStr(f, "auth-file"),
+ 			AuthPairs:        authPairs,
+--- a/cmd/socks.go
++++ b/cmd/socks.go
+@@ -13,11 +13,11 @@
+ 	rootCmd.AddCommand(socksCmd)
+ 	f := socksCmd.Flags()
+ 	f.StringSliceP("local", "p", []string{":33080"}, "local listen address(es)")
+-	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tcps|tls|kcp|ws|wss")
++	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tls|kcp|ws|wss")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
+ 	f.StringP("key", "K", "proxy.key", "TLS key")
+ 	f.StringArrayP("parent", "P", nil, "parent SOCKS5 address (repeatable)")
+-	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tcps|tls|kcp|ssh|ws|wss")
++	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tls|kcp|ssh")
+ 	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
+ 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
+ 	f.StringP("ssh-user", "u", "", "SSH user")
+@@ -34,7 +34,7 @@
+ 	durationSecondsFlag(f, "auth-fail-cache", 0, "failed auth cache duration (bare values are seconds)")
+ 	durationMillisFlag(f, "timeout", 5*time.Second, "dial timeout")
+ 	durationSecondsFlag(f, "interval", 10*time.Second, "direct reachability probe interval (bare values are seconds)")
+-	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit for requests without a user or IP quota (0=unlimited)")
++	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit, applied before user and IP quotas (0=unlimited)")
+ 	f.Int64P("max-conns-rate", "", 20, "max accepted connections per second (0=unlimited)")
+ 	f.StringP("rate-limit", "r", "0", "per-conn rate limit bytes/sec, supports K/M/G suffix (0=unlimited)")
+ 	f.StringP("limit", "l", "", "alias for --rate-limit")
+@@ -56,7 +56,6 @@
+ 	f.StringP("blocked", "b", "", "blocked domain list file (use parent)")
+ 	f.StringP("direct", "d", "", "direct domain list file (bypass parent)")
+ 	f.BoolP("always", "", false, "always use parent proxy")
+-	f.StringArrayP("local-bind-ips", "g", nil, localBindIPsHelp)
+ 	f.StringP("intelligent", "", "parent", "routing mode for unknown targets: intelligent|direct|parent")
+ 	f.StringP("geoip", "", "", "MaxMind MMDB file for GeoIP routing")
+ 	f.StringP("geosite", "", "", "GeoSite domain list file for routing")
+@@ -64,7 +63,6 @@
+ 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key")
+ 	addKCPTuningFlags(f)
+ 	addWSCipherFlags(f, "local", "parent")
+-	addTCPSFlags(f, false)
+ 	f.StringP("ip-allow", "", "", "IP allow file")
+ 	f.StringP("ip-deny", "", "", "IP deny file")
+ 	f.StringP("ip-limit", "", "", "IP policy file: ip:conns:rate:upstream")
+@@ -89,10 +87,9 @@
+ }
+ 
+ var socksCmd = &cobra.Command{
+-	PreRunE: validateTCPSFlags,
+-	Use:     "socks",
+-	Short:   "SOCKS5 proxy",
+-	Args:    cobra.NoArgs,
++	Use:   "socks",
++	Short: "SOCKS5 proxy",
++	Args:  cobra.NoArgs,
+ 	RunE: func(cmd *cobra.Command, args []string) error {
+ 		f := cmd.Flags()
+ 		setupLogging(f)
+@@ -125,13 +122,10 @@
+ 		}
+ 		cfg := svcs5.Config{
+ 			LocalAddrs:       locals,
+-			LocalBindIPs:     mustStringSlice(f, "local-bind-ips"),
+ 			LocalType:        mustStr(f, "local-type"),
+ 			LocalTLSSingle:   mustBool(f, "local-tls-single"),
+ 			LocalWS:          wsCipherFlags(f, "local"),
+ 			ParentWS:         wsCipherFlags(f, "parent"),
+-			LocalTCPS:        tcpsCipherFlags(f, "local"),
+-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
+ 			CertFile:         mustStr(f, "cert"),
+ 			KeyFile:          mustStr(f, "key"),
+ 			CertBytes:        certBytes,
+--- a/cmd/sps.go
++++ b/cmd/sps.go
+@@ -20,12 +20,11 @@
+ 	f := spsCmd.Flags()
+ 	f.BoolP("help", "", false, "help for sps")
+ 	f.StringSliceP("local", "p", []string{":33080"}, "local listen address(es)")
+-	f.StringArrayP("local-bind-ips", "g", nil, localBindIPsHelp)
+-	f.StringP("local-type", "t", "tcp", "local transport: tcp|tcps|tls|kcp|ws|wss|h2|h2c|quic")
++	f.StringP("local-type", "t", "tcp", "local transport: tcp|tls|kcp|ws|wss|h2|h2c|quic")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
+ 	f.StringP("key", "K", "proxy.key", "TLS key")
+ 	f.StringArrayP("parent", "P", nil, "parent address (repeatable)")
+-	f.StringP("parent-type", "T", "tcp", "parent transport: tcp|tcps|tls|kcp|ssh|ws|wss|h2|h2c|quic")
++	f.StringP("parent-type", "T", "tcp", "parent transport: tcp|tls|kcp|ssh|ws|wss|h2|h2c|quic")
+ 	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
+ 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
+ 	proto := f.StringP("parent-service-type", "S", "http", "parent proxy protocol: http|socks|ss")
+@@ -42,7 +41,7 @@
+ 	durationSecondsFlag(f, "auth-cache", 0, "successful auth cache duration (bare values are seconds)")
+ 	durationSecondsFlag(f, "auth-fail-cache", 0, "failed auth cache duration (bare values are seconds)")
+ 	f.VarP(&durationValue{5 * time.Second, time.Millisecond}, "timeout", "i", "timeout (bare values are milliseconds)")
+-	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit for requests without a user or IP quota (0=unlimited)")
++	f.Int64P("max-conns", "", 0, "service-wide concurrent connection limit, applied before user and IP quotas (0=unlimited)")
+ 	f.Int64P("max-conns-rate", "", 20, "max accepted connections per second (0=unlimited)")
+ 	f.StringP("rate-limit", "r", "0", "per-conn rate limit bytes/sec, supports K/M/G suffix (0=unlimited)")
+ 	f.StringP("limit", "l", "", "alias for --rate-limit")
+@@ -64,7 +63,6 @@
+ 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key")
+ 	addKCPTuningFlags(f)
+ 	addWSCipherFlags(f, "local", "parent")
+-	addTCPSFlags(f, false)
+ 	f.StringP("ip-allow", "", "", "IP allow file")
+ 	f.StringP("ip-deny", "", "", "IP deny file")
+ 	f.StringP("ip-limit", "", "", "IP policy file: ip:conns:rate:upstream")
+@@ -101,10 +99,9 @@
+ }
+ 
+ var spsCmd = &cobra.Command{
+-	PreRunE: validateTCPSFlags,
+-	Use:     "sps",
+-	Short:   "SPS protocol converter (HTTP+SOCKS5 → any upstream)",
+-	Args:    cobra.NoArgs,
++	Use:   "sps",
++	Short: "SPS protocol converter (HTTP+SOCKS5 → any upstream)",
++	Args:  cobra.NoArgs,
+ 	RunE: func(cmd *cobra.Command, args []string) error {
+ 		f := cmd.Flags()
+ 		if mustBool(f, "help") {
+@@ -140,13 +137,10 @@
+ 		}
+ 		cfg := svcsps.Config{
+ 			LocalAddrs:       locals,
+-			LocalBindIPs:     mustStringSlice(f, "local-bind-ips"),
+ 			LocalType:        mustStr(f, "local-type"),
+ 			LocalTLSSingle:   mustBool(f, "local-tls-single"),
+ 			LocalWS:          wsCipherFlags(f, "local"),
+ 			ParentWS:         wsCipherFlags(f, "parent"),
+-			LocalTCPS:        tcpsCipherFlags(f, "local"),
+-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
+ 			CertFile:         mustStr(f, "cert"),
+ 			KeyFile:          mustStr(f, "key"),
+ 			CertBytes:        certBytes,
+--- a/cmd/tcp.go
++++ b/cmd/tcp.go
+@@ -1,28 +1,23 @@
+ package cmd
+ 
+ import (
+-	"errors"
+-	"fmt"
+-	"strings"
+ 	"time"
+ 
+ 	svctcp "goproxy/services/tcp"
+-	"goproxy/transport"
+ 	"goproxy/utils"
+ 
+ 	"github.com/spf13/cobra"
+-	"github.com/spf13/pflag"
+ )
+ 
+ func init() {
+ 	rootCmd.AddCommand(tcpCmd)
+ 	f := tcpCmd.Flags()
+ 	f.StringSliceP("local", "p", []string{":33080"}, "local listen address(es)")
+-	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tcps|tls|kcp|ws|wss")
++	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tls")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS certificate file")
+ 	f.StringP("key", "K", "proxy.key", "TLS key file")
+ 	f.StringArrayP("parent", "P", nil, "parent address (repeatable)")
+-	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tcps|tls|udp|kcp|ws|wss")
++	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tls|udp|kcp")
+ 	durationMillisFlag(f, "timeout", 10*time.Second, "dial timeout")
+ 	f.Int64P("max-conns", "", 0, "max concurrent connections")
+ 	f.Int64P("max-conns-rate", "", 20, "max accepted connections per second (0=unlimited)")
+@@ -38,18 +33,17 @@
+ 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
+ 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
+ 	f.BoolP("lb-onlyha", "", false, "only use high-availability failover mode")
+-	f.StringP("encrypt-key", "e", "", "local AES key")
+-	f.BoolP("compress", "c", false, "compress local side")
++	f.StringP("encrypt-key", "e", "", "AES key (local side, alias for -z)")
++	f.BoolP("compress", "c", false, "compress (local side, alias for -m)")
+ 	f.BoolP("c", "", false, "alias for --compress")
+-	f.String("local-encrypt", "", "local-side AES encrypt key (-z on non-TCPS streams)")
+-	f.String("parent-encrypt", "", "parent-side AES encrypt key (-Z on non-TCPS streams)")
+-	f.Bool("local-compress", false, "compress local side (-m on non-TCPS streams)")
+-	f.Bool("parent-compress", false, "compress parent side (-M on non-TCPS streams)")
++	f.StringP("local-encrypt", "z", "", "local-side AES encrypt key")
++	f.StringP("parent-encrypt", "Z", "", "parent-side AES encrypt key")
++	f.BoolP("local-compress", "m", false, "compress local side")
++	f.BoolP("parent-compress", "M", false, "compress parent side")
+ 	f.BoolP("C", "", false, "alias for --parent-compress")
+ 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key")
+ 	addKCPTuningFlags(f)
+ 	addWSCipherFlags(f, "local", "parent")
+-	addTCPSFlags(f, true)
+ 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
+ 	f.StringP("ip-allow", "", "", "IP allow-list file")
+ 	f.StringP("ip-deny", "", "", "IP deny-list file")
+@@ -67,162 +61,10 @@
+ 	f.BoolP("nolog", "", false, "disable logging output")
+ }
+ 
+-// Only the four shorthands change meaning. Explicit long options always keep
+-// their own value, including when both encryption layers are requested.
+-func tcpCarrierFlags(flags *pflag.FlagSet, localTCPS, parentTCPS bool) *pflag.FlagSet {
+-	short := make(map[string]string)
+-	if !localTCPS {
+-		short["local-tcps-method"], short["local-compress"] = "", "m"
+-		short["local-tcps-password"], short["local-encrypt"] = "", "z"
+-	}
+-	if !parentTCPS {
+-		short["parent-tcps-method"], short["parent-compress"] = "", "M"
+-		short["parent-tcps-password"], short["parent-encrypt"] = "", "Z"
+-	}
+-	parser := pflag.NewFlagSet("tcp", pflag.ContinueOnError)
+-	flags.VisitAll(func(flag *pflag.Flag) {
+-		copy := *flag
+-		if s, ok := short[flag.Name]; ok {
+-			copy.Shorthand = s
+-		}
+-		parser.AddFlag(&copy)
+-	})
+-	return parser
+-}
+-
+-var errTCPFlagSyntax = errors.New("tcp expects options only. Use --local-compress or --parent-compress for compression, --local-encrypt or --parent-encrypt for a stream key, and the explicit TCPS method and password options for TCPS")
+-
+-type tcpFlagValue struct {
+-	name, value  string
+-	carrierShort bool
+-}
+-
+-func looksLikeTCPOption(f *pflag.FlagSet, arg string) bool {
+-	if name, ok := strings.CutPrefix(arg, "--"); ok {
+-		name, _, _ = strings.Cut(name, "=")
+-		return name == "" || f.Lookup(name) != nil
+-	}
+-	return len(arg) > 1 && arg[0] == '-' && f.ShorthandLookup(arg[1:2]) != nil
+-}
+-
+-func tcpFlagValues(parser *pflag.FlagSet, args []string) ([]tcpFlagValue, error) {
+-	var values []tcpFlagValue
+-	for len(args) > 0 {
+-		arg := args[0]
+-		args = args[1:]
+-		if arg == "--" && len(args) == 0 {
+-			break
+-		}
+-		if len(arg) < 2 || arg[0] != '-' || arg == "--" {
+-			return nil, errTCPFlagSyntax
+-		}
+-		// Let pflag split a shorthand group. An empty positional marker tells
+-		// us whether its final flag needs the next word, before it can eat -z.
+-		before := len(values)
+-		err := parser.ParseAll([]string{arg, ""}, func(f *pflag.Flag, v string) error {
+-			short := arg[1] != '-' && strings.ContainsAny(f.Shorthand, "mMzZ")
+-			values = append(values, tcpFlagValue{f.Name, v, short})
+-			return nil
+-		})
+-		if err != nil || len(values) == before {
+-			return nil, errTCPFlagSyntax
+-		}
+-		last := &values[len(values)-1]
+-		if parser.NArg() == 0 {
+-			if len(args) == 0 || (last.carrierShort && looksLikeTCPOption(parser, args[0])) {
+-				return nil, fmt.Errorf("--%s needs a value. Use --%s=value for a value resembling an option", last.name, last.name)
+-			}
+-			last.value, args = args[0], args[1:]
+-		} else if last.carrierShort && last.value == "=" && !strings.HasSuffix(arg, "==") {
+-			// pflag v1.0.5 reads an empty short assignment (-z=) as "=".
+-			last.value = ""
+-		}
+-	}
+-	return values, nil
+-}
+-
+-func parseTCPFlags(cmd *cobra.Command, args []string) error {
+-	f := cmd.Flags()
+-	var selected []tcpFlagValue
+-	matched := false
+-	var syntaxErr error
+-	// A carrier may follow its flags. Check the four possible arities without
+-	// calling Value.Set, which would append repeatable flags on every pass.
+-	for _, localTCPS := range []bool{false, true} {
+-		for _, parentTCPS := range []bool{false, true} {
+-			values, err := tcpFlagValues(tcpCarrierFlags(f, localTCPS, parentTCPS), args)
+-			if err != nil {
+-				if syntaxErr == nil {
+-					syntaxErr = err
+-				} else if syntaxErr.Error() != err.Error() {
+-					syntaxErr = errTCPFlagSyntax
+-				}
+-				continue
+-			}
+-			local, parent := mustStr(f, "local-type"), mustStr(f, "parent-type")
+-			for _, v := range values {
+-				switch v.name {
+-				case "local-type":
+-					local = v.value
+-				case "parent-type":
+-					parent = v.value
+-				}
+-			}
+-			if (local == "tcps") != localTCPS || (parent == "tcps") != parentTCPS {
+-				continue
+-			}
+-			if matched {
+-				return errTCPFlagSyntax
+-			}
+-			selected, matched = values, true
+-		}
+-	}
+-	if !matched {
+-		if syntaxErr != nil {
+-			return syntaxErr
+-		}
+-		return errTCPFlagSyntax
+-	}
+-	for _, v := range selected {
+-		if v.carrierShort && v.value == "" {
+-			return fmt.Errorf("--%s requires a nonempty value", v.name)
+-		}
+-		if err := f.Set(v.name, v.value); err != nil {
+-			return fmt.Errorf("invalid value for --%s", v.name)
+-		}
+-	}
+-	if mustBool(f, "help") {
+-		return pflag.ErrHelp
+-	}
+-	if err := validateTCPSFlags(cmd, nil); err != nil {
+-		return err
+-	}
+-	// Validate before listening. In particular, -MZkey is a single TCPS
+-	// method argument even if a later option replaces the effective method.
+-	for _, v := range selected {
+-		side, isMethod := strings.CutSuffix(v.name, "-tcps-method")
+-		if !isMethod || mustStr(f, side+"-type") != "tcps" {
+-			continue
+-		}
+-		if !v.carrierShort && v.value != mustStr(f, v.name) {
+-			continue
+-		}
+-		if !transport.ValidStreamCipherMethod(v.value) {
+-			return fmt.Errorf("--%s requires a supported TCPS cipher method", v.name)
+-		}
+-	}
+-	if mustStr(f, "parent-type") == "udp" && (mustStr(f, "parent-encrypt") != "" || mustBoolAlias(f, "parent-compress", "C")) {
+-		return errors.New("--parent-encrypt and --parent-compress require a stream parent. Choose a stream transport for -T")
+-	}
+-	return nil
+-}
+-
+ var tcpCmd = &cobra.Command{
+-	Use:                "tcp",
+-	Short:              "TCP port forwarding proxy",
+-	DisableFlagParsing: true,
+-	SilenceUsage:       true,
+-	Args:               parseTCPFlags,
++	Use:   "tcp",
++	Short: "TCP port forwarding proxy",
++	Args:  cobra.NoArgs,
+ 	RunE: func(cmd *cobra.Command, args []string) error {
+ 		f := cmd.Flags()
+ 		setupLogging(f)
+@@ -267,8 +109,6 @@
+ 			LocalTLSSingle:   mustBool(f, "local-tls-single"),
+ 			LocalWS:          wsCipherFlags(f, "local"),
+ 			ParentWS:         wsCipherFlags(f, "parent"),
+-			LocalTCPS:        tcpsCipherFlags(f, "local"),
+-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
+ 			CertFile:         mustStr(f, "cert"),
+ 			KeyFile:          mustStr(f, "key"),
+ 			CertBytes:        certBytes,
+--- a/cmd/tunnel2.go
++++ b/cmd/tunnel2.go
+@@ -81,8 +81,7 @@
+ func init() {
+ 	rootCmd.AddCommand(tserverCmd)
+ 	f := tserverCmd.Flags()
+-	parent := f.StringP("parent", "P", "", "tbridge host:port (:port uses IPv4 loopback)")
+-	f.StringVar(parent, "bridge", "", "alias for --parent")
++	f.StringP("bridge", "P", "", "tbridge host:port (:port uses IPv4 loopback)")
+ 	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
+ 	f.StringP("key", "K", "proxy.key", "TLS key")
+@@ -128,7 +127,7 @@
+ 			return err
+ 		}
+ 		cfg := svctun2.ServerConfig{
+-			BridgeAddr:  mustStr(f, "parent"),
++			BridgeAddr:  mustStr(f, "bridge"),
+ 			ParentType:  mustStr(f, "parent-type"),
+ 			CertFile:    mustStr(f, "cert"),
+ 			KeyFile:     mustStr(f, "key"),
+@@ -159,8 +158,7 @@
+ func init() {
+ 	rootCmd.AddCommand(tclientCmd)
+ 	f := tclientCmd.Flags()
+-	parent := f.StringP("parent", "P", "", "tbridge host:port (:port uses IPv4 loopback)")
+-	f.StringVar(parent, "bridge", "", "alias for --parent")
++	f.StringP("bridge", "P", "", "tbridge host:port (:port uses IPv4 loopback)")
+ 	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
+ 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
+ 	f.StringP("key", "K", "proxy.key", "TLS key")
+@@ -202,7 +200,7 @@
+ 			return err
+ 		}
+ 		cfg := svctun2.ClientConfig{
+-			BridgeAddr: mustStr(f, "parent"),
++			BridgeAddr: mustStr(f, "bridge"),
+ 			ParentType: mustStr(f, "parent-type"),
+ 			CertFile:   mustStr(f, "cert"),
+ 			KeyFile:    mustStr(f, "key"),
+--- a/filter/reachability.go
++++ b/filter/reachability.go
+@@ -6,8 +6,6 @@
+ 	"sync"
+ 	"time"
+ 
+-	"goproxy/utils"
+-
+ 	"github.com/sagernet/sing/common/cache"
+ )
+ 
+@@ -45,34 +43,14 @@
+ }
+ 
+ func (r *Reachability) Decide(target, outgoing string) Decision {
+-	return r.DecideContext(context.Background(), target, outgoing, nil)
+-}
+-
+-// Resolve a newly registered probe once. The parent CONNECT retains the
+-// requested authority, and background checks use the address registered here.
+-func (r *Reachability) DecideContext(ctx context.Context, target, outgoing string, resolver *utils.DNSResolver) Decision {
+ 	host, _, err := net.SplitHostPort(target)
+ 	if err != nil {
+ 		return DecisionProxy
+ 	}
+ 	now := time.Now()
+-	key := routeKey{normalizeDomain(host), outgoing}
+-	entry, known := r.hosts.Load(key)
+-	if !known {
+-		addr := target
+-		if resolver != nil {
+-			resolved, err := resolver.ResolveAddrFromTimeout(ctx, target, outgoing, r.timeout)
+-			if ctx.Err() != nil {
+-				return DecisionProxy
+-			}
+-			if err == nil {
+-				addr = resolved
+-			}
+-		}
+-		entry, known = r.hosts.LoadOrStore(key, func() *hostProbe {
+-			return &hostProbe{target: addr, outgoing: outgoing, used: now}
+-		})
+-	}
++	entry, known := r.hosts.LoadOrStore(routeKey{normalizeDomain(host), outgoing}, func() *hostProbe {
++		return &hostProbe{target: target, outgoing: outgoing, used: now}
++	})
+ 	entry.mu.Lock()
+ 	defer entry.mu.Unlock()
+ 	entry.used = now
+@@ -84,12 +62,6 @@
+ 	return DecisionDirect
+ }
+ 
+-func (r *Reachability) RunTCP(ctx context.Context) {
+-	r.Run(ctx, func(ctx context.Context, addr, outgoing string) (net.Conn, error) {
+-		return utils.DialTCPFrom(ctx, addr, outgoing, r.timeout)
+-	})
+-}
+-
+ func (r *Reachability) Run(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error)) {
+ 	ticker := time.NewTicker(r.interval)
+ 	defer ticker.Stop()
+--- a/lb/lb.go
++++ b/lb/lb.go
+@@ -172,7 +172,8 @@
+ 	return NewWithProbe(addrs, method, hashByTarget, onlyHA, retryTime, timeout, ProbeRoute{Network: network})
+ }
+ 
+-// ProbeRoute configures parent health checks for proxy services and forwarders.
++// ProbeRoute controls the first hop used to check a parent. When using a
++// jumper, only the jumper hostname is resolved on this machine.
+ type ProbeRoute struct {
+ 	Network    string
+ 	Jumper     *url.URL
+@@ -398,8 +399,10 @@
+ 			listenerIndex = (listenerIndex + 1) % n
+ 		}
+ 		start := time.Now()
+-		err := probe.check(b.ctx, addr, listener, b.timeout)
++		dialCtx, cancel := context.WithTimeout(b.ctx, b.timeout)
++		err := probe.check(dialCtx, addr, listener, b.timeout)
+ 		elapsed := time.Since(start)
++		cancel()
+ 		if b.ctx.Err() != nil {
+ 			return
+ 		}
+@@ -427,22 +430,6 @@
+ }
+ 
+ func (p ProbeRoute) check(ctx context.Context, addr, listener string, timeout time.Duration) error {
+-	if p.ProxyProtocol != "" && p.Parent.Type != "quic" {
+-		// Only a resolved address reaches the ordinary heartbeat's TCP dial.
+-		// DNS and connect each have a full timeout, both bounded by shutdown.
+-		peer, err := p.resolveTCPParent(ctx, addr, timeout)
+-		if err != nil {
+-			return err
+-		}
+-		conn, err := utils.DialTCPFrom(ctx, peer, "", timeout)
+-		if err == nil {
+-			_ = conn.Close()
+-		}
+-		return err
+-	}
+-
+-	ctx, cancel := context.WithTimeout(ctx, timeout)
+-	defer cancel()
+ 	peer := addr
+ 	if p.Jumper != nil {
+ 		peer = p.Jumper.Host
+@@ -464,10 +451,7 @@
+ 	}
+ 	if p.Parent.Type == "quic" {
+ 		opts := p.Parent
+-		opts.LocalIP, opts.Timeout = source, timeout
+-		if p.Resolver != nil {
+-			opts.Resolver = p.Resolver
+-		}
++		opts.LocalIP, opts.Resolver, opts.Timeout = source, p.Resolver, timeout
+ 		if p.Jumper != nil {
+ 			opts.Jumper = p.Jumper.String()
+ 		}
+@@ -497,36 +481,6 @@
+ 	}
+ 	_ = conn.Close()
+ 	return nil
+-}
+-
+-func (p ProbeRoute) resolveTCPParent(ctx context.Context, addr string, timeout time.Duration) (string, error) {
+-	if p.Resolver != nil {
+-		return p.Resolver.ResolveAddrFromTimeout(ctx, addr, "", timeout)
+-	}
+-	host, port, err := net.SplitHostPort(addr)
+-	if err != nil {
+-		return "", err
+-	}
+-	ctx, cancel := context.WithTimeout(ctx, timeout)
+-	defer cancel()
+-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+-	if err != nil {
+-		return "", err
+-	}
+-	if len(ips) == 0 {
+-		return "", &net.DNSError{Err: "no address records", Name: host, IsNotFound: true}
+-	}
+-	// ResolveHost selects one IPv4 address when available, otherwise one IPv6.
+-	var ipv4 []net.IPAddr
+-	for _, ip := range ips {
+-		if ip.IP.To4() != nil {
+-			ipv4 = append(ipv4, ip)
+-		}
+-	}
+-	if len(ipv4) != 0 {
+-		ips = ipv4
+-	}
+-	return net.JoinHostPort(ips[rand.Intn(len(ips))].String(), port), nil
+ }
+ 
+ func healthCheckAddr(raw string) string {
+--- a/services/http/service.go
++++ b/services/http/service.go
+@@ -27,9 +27,7 @@
+ // Config holds all parameters for the HTTP proxy service.
+ type Config struct {
+ 	LocalWS, ParentWS utils.WSCipherConfig
+-	LocalTCPS         utils.StreamCipherConfig
+-	ParentTCPS        utils.StreamCipherConfig
+-	LocalTLSSingle    bool
++	LocalTLSSingle bool
+ 	// Listening
+ 	LocalAddrs []string // parsed from -p
+ 	LocalType  string   // tcp | tls | kcp
+@@ -106,7 +104,6 @@
+ 
+ 	// Misc
+ 	GatewayIP    string
+-	LocalBindIPs []string
+ 	Timeout      time.Duration
+ 	DNSAddresses []string
+ 	DNSTTL       time.Duration
+@@ -154,7 +151,6 @@
+ 	control      *utils.ControlManager
+ 	connLimit    *utils.ConcurrentLimiter
+ 	bindSelector *utils.BindSelector
+-	loopGuard           *utils.ProxyLoopGuard
+ 	cancel       context.CancelFunc
+ }
+ 
+@@ -176,13 +172,9 @@
+ 	if err := utils.ValidateTrafficMode(cfg.TrafficMode); err != nil {
+ 		return nil, err
+ 	}
+-	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
+-	if err != nil {
+-		return nil, err
+-	}
+ 	s := &Service{
+ 		cfg:          cfg,
+-		resolver:     resolver,
++		resolver:     utils.NewDNSResolverInterface(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface),
+ 		userLimit:    auth.NewUserConnLimiter(),
+ 		ipLimit:      auth.NewUserConnLimiter(),
+ 		connRate:     utils.NewConnRateLimiter(cfg.MaxConnsRate),
+@@ -195,7 +187,6 @@
+ 	if err := s.bindSelector.Validate(); err != nil {
+ 		return nil, err
+ 	}
+-	s.loopGuard = utils.NewProxyLoopGuard(append(splitGatewayIPs(cfg.GatewayIP), cfg.LocalBindIPs...), s.bindSelector, s.resolver, cfg.Timeout)
+ 	keepGeoIP := false
+ 	defer func() {
+ 		if !keepGeoIP && s.geoIPReader != nil {
+@@ -268,10 +259,8 @@
+ 		if method == "" {
+ 			method = lb.RoundRobin
+ 		}
+-		// v15.2 creates the HTTP heartbeat group before installing custom DNS.
+-		// The parent transport still carries the service resolver for QUIC.
+ 		s.balancer = lb.NewWithProbe(cfg.ParentAddrs, method, cfg.LBHashTarget, cfg.LBOnlyHA,
+-			cfg.LBRetryTime, cfg.LBTimeout, lb.ProbeRoute{Jumper: jumper,
++			cfg.LBRetryTime, cfg.LBTimeout, lb.ProbeRoute{Jumper: jumper, Resolver: s.resolver,
+ 				Bind: s.bindSelector, Listeners: cfg.LocalAddrs, Parent: s.parentTransport(), ProxyProtocol: "http"})
+ 	}
+ 	s.control.SetInvalidator(func(user, ip string) { auth.InvalidateCache(s.authn, user, ip) })
+@@ -305,7 +294,6 @@
+ 		TLSSingle: s.cfg.LocalTLSSingle,
+ 		HTTP2Proxy: true,
+ 		WSCipher: s.cfg.LocalWS,
+-		TCPSCipher: s.cfg.LocalTCPS,
+ 		Type:       s.cfg.LocalType,
+ 		CertFile:   s.cfg.CertFile,
+ 		KeyFile:    s.cfg.KeyFile,
+@@ -331,7 +319,7 @@
+ 	}
+ 	s.control.Start(ctx)
+ 	if s.reachability != nil {
+-		s.workers.Go(func() { s.reachability.RunTCP(ctx) })
++		s.workers.Go(func() { s.reachability.Run(ctx, s.dialDirect) })
+ 	}
+ 	for _, ln := range s.listeners {
+ 		utils.Info("http proxy listening on %s", ln.Addr())
+@@ -395,9 +383,14 @@
+ 			conn.Close()
+ 			continue
+ 		}
++		if !s.connLimit.TryAcquire() {
++			conn.Close()
++			continue
++		}
+ 		s.workers.Add(1)
+ 		go func() {
+ 			defer s.workers.Done()
++			defer s.connLimit.Release()
+ 			s.handleConn(ctx, conn)
+ 		}()
+ 	}
+@@ -506,19 +499,11 @@
+ 			return
+ 		}
+ 		defer releaseIP()
+-		if (user != "" && !s.keyRate.Allow("user:"+user, policy.UserQPS)) || !s.keyRate.Allow("ip:"+srcIP, policy.IPQPS) {
++		if !s.keyRate.Allow("user:"+user, policy.UserQPS) || !s.keyRate.Allow("ip:"+srcIP, policy.IPQPS) {
+ 			_ = utils.WriteProxyStatus(conn, http.StatusTooManyRequests)
+ 			return
+ 		}
+ 	}
+-	if !s.access.Allow(host) {
+-		_ = utils.WriteProxyStatus(conn, http.StatusForbidden)
+-		return
+-	}
+-	if !policy.AcquireServiceConn(user, s.connLimit) {
+-		return
+-	}
+-	defer s.connLimit.Release()
+ 	ctx, unregisterControl := s.control.RegisterContext(ctx, conn, user)
+ 	defer unregisterControl()
+ 
+@@ -574,14 +559,10 @@
+ 			return
+ 		}
+ 	}
+-	if !policy.AcquireServiceConn("", s.connLimit) {
+-		return
+-	}
+-	defer s.connLimit.Release()
+ 	ctx, unregisterControl := s.control.RegisterContext(ctx, client, "")
+ 	defer unregisterControl()
+ 
+-	target, err := s.dialRequest(ctx, client, host, policy, false)
++	target, err := s.dialTarget(ctx, host, client.RemoteAddr().String(), client.LocalAddr().String(), policy, false)
+ 	if err != nil {
+ 		utils.Warn("http transparent TLS dial %s: %v", host, err)
+ 		return
+@@ -609,7 +590,12 @@
+ }
+ 
+ func (s *Service) handleConnect(ctx context.Context, client net.Conn, host, user string, policy auth.Result) {
+-	target, err := s.dialRequest(ctx, client, host, policy, false)
++	if !s.access.Allow(host) {
++		_ = utils.WriteProxyStatus(client, http.StatusForbidden)
++		return
++	}
++
++	target, err := s.dialTarget(ctx, host, client.RemoteAddr().String(), client.LocalAddr().String(), policy, false)
+ 	if err != nil {
+ 		_ = utils.WriteProxyStatus(client, http.StatusBadGateway)
+ 		utils.Warn("http CONNECT dial %s: %v", host, err)
+@@ -647,7 +633,12 @@
+ }
+ 
+ func (s *Service) handleHTTP(ctx context.Context, client net.Conn, br *bufio.Reader, req *http.Request, host, user string, policy auth.Result) {
+-	target, err := s.dialRequest(ctx, client, host, policy, utils.CanForwardHTTPProxyRequest(req))
++	if !s.access.Allow(host) {
++		fmt.Fprintf(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
++		return
++	}
++
++	target, err := s.dialTarget(ctx, host, client.RemoteAddr().String(), client.LocalAddr().String(), policy, utils.CanForwardHTTPProxyRequest(req))
+ 	if err != nil {
+ 		fmt.Fprintf(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+ 		utils.Warn("http dial %s: %v", host, err)
+@@ -683,21 +674,8 @@
+ 	}
+ }
+ 
+-func (s *Service) dialRequest(ctx context.Context, client net.Conn, host string, policy auth.Result, forwardHTTP bool) (net.Conn, error) {
+-	return utils.DialForProxyReply(client, s.cfg.Timeout, func() (net.Conn, error) {
+-		return s.dialTarget(ctx, host, client.RemoteAddr().String(), client.LocalAddr().String(), policy, forwardHTTP)
+-	})
+-}
+-
+ // dialTarget determines how to connect to the target: direct or via upstream.
+ func (s *Service) dialTarget(ctx context.Context, host, clientAddr, listenerAddr string, policy auth.Result, forwardHTTP bool) (net.Conn, error) {
+-	gateway := s.isGatewayTarget(host)
+-	if gateway && s.isGatewayListenTarget(host, listenerAddr) {
+-		return nil, fmt.Errorf("refusing proxy loop to configured gateway %s", host)
+-	}
+-	if s.loopGuard.Matches(ctx, listenerAddr, host) {
+-		return nil, fmt.Errorf("refusing proxy loop to %s", host)
+-	}
+ 	decision := filter.DecisionUnknown
+ 	if s.cfg.Always {
+ 		decision = filter.DecisionProxy
+@@ -726,7 +704,10 @@
+ 	if decision == filter.DecisionUnknown {
+ 		decision = filter.UnlistedDecision(s.cfg.Intelligent)
+ 	}
+-	if gateway {
++	if s.isGatewayTarget(host) {
++		if s.isGatewayListenTarget(host, listenerAddr) {
++			return nil, fmt.Errorf("refusing proxy loop to configured gateway %s", host)
++		}
+ 		decision = filter.DecisionDirect
+ 	}
+ 
+@@ -737,15 +718,15 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if decision == filter.DecisionUnknown && s.reachability.DecideContext(ctx, host, outgoing, s.resolver) == filter.DecisionProxy {
++	if decision == filter.DecisionUnknown && s.reachability.Decide(host, outgoing) == filter.DecisionProxy {
+ 		return s.dialViaParent(ctx, host, clientAddr, listenerAddr, policy, forwardHTTP)
+ 	}
+-	return s.loopGuard.DialDirectTCP(ctx, s.resolver, listenerAddr, host, outgoing, s.cfg.Timeout)
++	return s.dialDirect(ctx, host, outgoing)
+ }
+ 
+ func (s *Service) isGatewayTarget(target string) bool {
+-	targetHost, _, err := net.SplitHostPort(target)
+-	if err != nil {
++	targetHost, _, ok := splitHostPort(target)
++	if !ok {
+ 		return false
+ 	}
+ 	for _, gateway := range splitGatewayIPs(s.cfg.GatewayIP) {
+@@ -757,15 +738,15 @@
+ }
+ 
+ func (s *Service) isGatewayListenTarget(target, listenerAddr string) bool {
+-	_, targetPort, err := net.SplitHostPort(target)
+-	if err != nil || targetPort == "" {
++	_, targetPort, ok := splitHostPort(target)
++	if !ok || targetPort == "" {
+ 		return false
+ 	}
+-	if _, listenerPort, err := net.SplitHostPort(listenerAddr); err == nil && listenerPort == targetPort {
++	if _, listenerPort, ok := splitHostPort(listenerAddr); ok && listenerPort == targetPort {
+ 		return true
+ 	}
+ 	for _, addr := range s.cfg.LocalAddrs {
+-		if _, port, err := net.SplitHostPort(addr); err == nil && port == targetPort {
++		if _, port, ok := splitHostPort(addr); ok && port == targetPort {
+ 			return true
+ 		}
+ 	}
+@@ -782,7 +763,7 @@
+ 		if field == "" {
+ 			continue
+ 		}
+-		if host, _, err := net.SplitHostPort(field); err == nil {
++		if host, _, ok := splitHostPort(field); ok {
+ 			field = host
+ 		}
+ 		out = append(out, strings.Trim(field, "[]"))
+@@ -804,11 +785,35 @@
+ 	return strings.EqualFold(a, b)
+ }
+ 
++func splitHostPort(addr string) (host, port string, ok bool) {
++	host, port, err := net.SplitHostPort(addr)
++	if err == nil {
++		return strings.Trim(host, "[]"), port, true
++	}
++	if strings.HasPrefix(addr, ":") {
++		return "", strings.TrimPrefix(addr, ":"), true
++	}
++	return "", "", false
++}
++
++func (s *Service) dialDirect(ctx context.Context, host, outgoing string) (net.Conn, error) {
++	dialer, err := transport.NewDialer(transport.Options{
++		Type:         "tcp",
++		Timeout:      s.cfg.Timeout,
++		LocalIP:      outgoing,
++		Jumper:       s.cfg.Jumper,
++		Resolver:     s.resolver,
++	})
++	if err != nil {
++		return nil, err
++	}
++	return dialer.Dial(ctx, host)
++}
++
+ func (s *Service) parentTransport() transport.Options {
+ 	return transport.Options{
+ 		Type: s.cfg.ParentType, HTTP2Proxy: true, WSCipher: s.cfg.ParentWS,
+-		TCPSCipher: s.cfg.ParentTCPS,
+-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
++		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+ 		TLSSingle: s.cfg.ParentTLSSingle, EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
+ 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
+ 		SSHUser: s.cfg.SSHUser, SSHPass: s.cfg.SSHPass, SSHKey: s.cfg.SSHKey, SSHKeyPassphrase: s.cfg.SSHKeyPassphrase,
+@@ -828,7 +833,7 @@
+ 	if endpoint.Proto != "http" && endpoint.Proto != "h2" && endpoint.Proto != "h2c" {
+ 		return nil, fmt.Errorf("http service requires HTTP upstream, got %s", endpoint.Proto)
+ 	}
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, endpoint.Addr), auth.Result{})
++	source, err := s.effectiveLocalIP(listenerAddr, endpoint.Addr, auth.Result{})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -917,7 +922,7 @@
+ 	if selector == nil {
+ 		selector = utils.NewBindSelector(s.cfg.BindListen, s.cfg.BindIPs, s.cfg.BindRefresh)
+ 	}
+-	return selector.SelectForPeer(listenerAddr, peerAddr)
++	return selector.SelectForPeer(listenerAddr, cmp.Or(s.cfg.Jumper, peerAddr))
+ }
+ 
+ // httpConnect sends HTTP CONNECT to an upstream HTTP proxy.
+--- a/services/socks5/service.go
++++ b/services/socks5/service.go
+@@ -47,10 +47,7 @@
+ type Config struct {
+ 	LocalTLSSingle    bool
+ 	LocalWS, ParentWS utils.WSCipherConfig
+-	LocalTCPS         utils.StreamCipherConfig
+-	ParentTCPS        utils.StreamCipherConfig
+ 	LocalAddrs        []string
+-	LocalBindIPs      []string
+ 	LocalType         string
+ 	CertFile          string
+ 	KeyFile           string
+@@ -147,7 +144,6 @@
+ 	fixedUDP     *socksudp.Relay
+ 	connLimit    *utils.ConcurrentLimiter
+ 	bindSelector *utils.BindSelector
+-	loopGuard           *utils.ProxyLoopGuard
+ 	lifecycle    sync.Mutex
+ 	workers      sync.WaitGroup
+ 	stopped      bool
+@@ -182,11 +178,7 @@
+ 		cfg.UDPEnabled = true
+ 		cfg.UDPFixed = true
+ 	}
+-	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
+-	if err != nil {
+-		return nil, err
+-	}
+-	udpRoute := socksudp.Outbound{Jumper: jumper, Resolver: resolver}
++	udpRoute := socksudp.Outbound{Jumper: jumper, Resolver: utils.NewDNSResolverInterface(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)}
+ 	if cfg.UDPEnabled || cfg.UDPFixed {
+ 		if err := udpRoute.Validate(); err != nil {
+ 			return nil, err
+@@ -208,7 +200,6 @@
+ 	if err := s.bindSelector.Validate(); err != nil {
+ 		return nil, err
+ 	}
+-	s.loopGuard = utils.NewProxyLoopGuard(cfg.LocalBindIPs, s.bindSelector, s.resolver, cfg.Timeout)
+ 	keepGeoIP := false
+ 	defer func() {
+ 		if !keepGeoIP && s.geoIPReader != nil {
+@@ -314,7 +305,6 @@
+ 	lOpts := transport.Options{
+ 		TLSSingle:  s.cfg.LocalTLSSingle,
+ 		WSCipher:   s.cfg.LocalWS,
+-		TCPSCipher: s.cfg.LocalTCPS,
+ 		Type:       s.cfg.LocalType,
+ 		CertFile:   s.cfg.CertFile,
+ 		KeyFile:    s.cfg.KeyFile,
+@@ -339,7 +329,7 @@
+ 	}
+ 	s.control.Start(ctx)
+ 	if s.reachability != nil {
+-		s.workers.Go(func() { s.reachability.RunTCP(ctx) })
++		s.workers.Go(func() { s.reachability.Run(ctx, s.dialDirect) })
+ 	}
+ 	if s.fixedUDP != nil {
+ 		s.workers.Add(1)
+@@ -413,9 +403,14 @@
+ 			conn.Close()
+ 			continue
+ 		}
++		if !s.connLimit.TryAcquire() {
++			conn.Close()
++			continue
++		}
+ 		s.workers.Add(1)
+ 		go func() {
+ 			defer s.workers.Done()
++			defer s.connLimit.Release()
+ 			s.handleConn(ctx, conn)
+ 		}()
+ 	}
+@@ -478,7 +473,7 @@
+ 		_ = utils.WriteFull(conn, []byte{socks5Ver, 0xff})
+ 		return
+ 	}
+-	quota, ok := auth.AcquireConnQuota(user, srcIP, policy.TCPQuota(user), s.userLimit, s.ipLimit, s.keyRate)
++	quota, ok := auth.AcquireConnQuota(user, srcIP, policy, s.userLimit, s.ipLimit, s.keyRate)
+ 	if !ok {
+ 		if anonymous {
+ 			_ = utils.WriteFull(conn, []byte{socks5Ver, 0xff})
+@@ -527,10 +522,6 @@
+ 			sendReply(conn, repNotAllowed, nil)
+ 			return
+ 		}
+-		if !policy.AcquireServiceConn(user, s.connLimit) {
+-			return
+-		}
+-		defer s.connLimit.Release()
+ 		s.handleConnect(ctx, conn, target, user, policy)
+ 	case cmdUDPAssoc:
+ 		if s.cfg.UDPEnabled {
+@@ -539,10 +530,6 @@
+ 				sendReply(conn, repNotAllowed, nil)
+ 				return
+ 			}
+-			if !udpPolicy.AcquireServiceConn(user, s.connLimit) {
+-				return
+-			}
+-			defer s.connLimit.Release()
+ 			s.handleUDPAssoc(ctx, conn, target, user, udpPolicy)
+ 		} else {
+ 			sendReply(conn, repCmdNotSupp, nil)
+@@ -595,10 +582,21 @@
+ 	return username, password, result, true
+ }
+ 
+-func (s *Service) dialConnect(ctx context.Context, conn net.Conn, targetAddr string, policy auth.Result, bound *net.Addr) (net.Conn, error) {
+-	if s.loopGuard.Matches(ctx, conn.LocalAddr().String(), targetAddr) {
+-		return nil, fmt.Errorf("refusing proxy loop to %s", targetAddr)
++func (s *Service) dialDirect(ctx context.Context, targetAddr, outgoing string) (net.Conn, error) {
++	dialer, err := transport.NewDialer(transport.Options{
++		Type:     "tcp",
++		Timeout:  s.cfg.Timeout,
++		LocalIP:  outgoing,
++		Jumper:   s.cfg.Jumper,
++		Resolver: s.resolver,
++	})
++	if err != nil {
++		return nil, err
+ 	}
++	return dialer.Dial(ctx, targetAddr)
++}
++
++func (s *Service) handleConnect(ctx context.Context, conn net.Conn, targetAddr, user string, policy auth.Result) {
+ 	// Routing decision
+ 	decision := filter.DecisionUnknown
+ 	if s.cfg.Always {
+@@ -626,28 +624,27 @@
+ 		decision = filter.UnlistedDecision(s.cfg.Intelligent)
+ 	}
+ 
++	var target net.Conn
++	var bound net.Addr
++	var err error
++
+ 	var outgoing string
+ 	if decision != filter.DecisionProxy {
+-		var err error
+ 		outgoing, err = s.effectiveLocalIP(conn.LocalAddr().String(), targetAddr, policy)
+ 		if err != nil {
+-			return nil, err
++			sendReply(conn, repHostUnreach, nil)
++			utils.Warn("socks5 connect %s: %v", targetAddr, err)
++			return
+ 		}
+ 		if decision == filter.DecisionUnknown {
+-			decision = s.reachability.DecideContext(ctx, targetAddr, outgoing, s.resolver)
++			decision = s.reachability.Decide(targetAddr, outgoing)
+ 		}
+ 	}
+ 	if decision == filter.DecisionProxy {
+-		return s.dialViaParent(ctx, targetAddr, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, bound)
++		target, err = s.dialViaParent(ctx, targetAddr, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, &bound)
++	} else {
++		target, err = s.dialDirect(ctx, targetAddr, outgoing)
+ 	}
+-	return s.loopGuard.DialDirectTCP(ctx, s.resolver, conn.LocalAddr().String(), targetAddr, outgoing, s.cfg.Timeout)
+-}
+-
+-func (s *Service) handleConnect(ctx context.Context, conn net.Conn, targetAddr, user string, policy auth.Result) {
+-	var bound net.Addr
+-	target, err := utils.DialForProxyReply(conn, s.cfg.Timeout, func() (net.Conn, error) {
+-		return s.dialConnect(ctx, conn, targetAddr, policy, &bound)
+-	})
+ 	if err != nil {
+ 		sendReply(conn, repHostUnreach, nil)
+ 		utils.Warn("socks5 connect %s: %v", targetAddr, err)
+@@ -725,10 +722,6 @@
+ 		sendReply(conn, repFail, nil)
+ 		return
+ 	}
+-	if s.authn != nil {
+-		release := auth.TrackEstablishedTCP(user, clientAddr, policy, s.userLimit, s.ipLimit)
+-		defer release()
+-	}
+ 	defer relay.Unregister(id)
+ 
+ 	if err := sendReply(conn, repSuccess, endpoint); err != nil {
+@@ -784,7 +777,7 @@
+ }
+ 
+ func (s *Service) exchangeUDPDirect(ctx context.Context, target string, payload []byte, listenerAddr string, policy auth.Result) (sent bool, reply []byte, err error) {
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, target), policy)
++	source, err := s.effectiveLocalIP(listenerAddr, target, policy)
+ 	if err != nil {
+ 		return false, nil, err
+ 	}
+@@ -823,7 +816,7 @@
+ 		return "", nil, err
+ 	}
+ 	defer release()
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, endpoint.Addr), auth.Result{})
++	source, err := s.effectiveLocalIP(listenerAddr, endpoint.Addr, auth.Result{})
+ 	if err != nil {
+ 		return "", nil, err
+ 	}
+@@ -867,8 +860,7 @@
+ func (s *Service) parentTransport() transport.Options {
+ 	return transport.Options{
+ 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
+-		TCPSCipher: s.cfg.ParentTCPS,
+-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
++		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+ 		TLSSingle: s.cfg.ParentTLSSingle,
+ 		EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
+ 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
+@@ -924,7 +916,7 @@
+ 		quota.Release()
+ 		return auth.Result{}, false
+ 	}
+-	if !quota.ApplyUDP(result, base.UserQPS) {
++	if !quota.Apply(result) {
+ 		return auth.Result{}, false
+ 	}
+ 	return mergeAuthPolicy(base, result), true
+@@ -983,7 +975,7 @@
+ 	if endpoint.Proto != "socks" {
+ 		return nil, fmt.Errorf("socks service requires SOCKS upstream, got %s", endpoint.Proto)
+ 	}
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, endpoint.Addr), auth.Result{})
++	source, err := s.effectiveLocalIP(listenerAddr, endpoint.Addr, auth.Result{})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1069,7 +1061,7 @@
+ 	if selector == nil {
+ 		selector = utils.NewBindSelector(s.cfg.BindListen, s.cfg.BindIPs, s.cfg.BindRefresh)
+ 	}
+-	return selector.SelectForPeer(listenerAddr, peerAddr)
++	return selector.SelectForPeer(listenerAddr, cmp.Or(s.cfg.Jumper, peerAddr))
+ }
+ 
+ // socks5Connect performs a SOCKS5 CONNECT handshake to the upstream (no auth).
+--- a/services/sps/service.go
++++ b/services/sps/service.go
+@@ -38,10 +38,7 @@
+ type Config struct {
+ 	LocalTLSSingle    bool
+ 	LocalWS, ParentWS utils.WSCipherConfig
+-	LocalTCPS         utils.StreamCipherConfig
+-	ParentTCPS        utils.StreamCipherConfig
+ 	LocalAddrs        []string
+-	LocalBindIPs      []string
+ 	LocalType         string
+ 	CertFile          string
+ 	KeyFile           string
+@@ -143,7 +140,6 @@
+ 	fixedUDP            *socksudp.Relay
+ 	connLimit           *utils.ConcurrentLimiter
+ 	bindSelector        *utils.BindSelector
+-	loopGuard           *utils.ProxyLoopGuard
+ 	ssUDPSlots          *socksudp.ExchangeSlots
+ 	lifecycle           sync.Mutex
+ 	workers             sync.WaitGroup
+@@ -153,14 +149,7 @@
+ }
+ 
+ func New(cfg Config) (*Service, error) {
+-	jumper, err := utils.ParseJumperForUpstreams(cfg.Jumper, cfg.ParentType, cfg.ParentAddrs, func(addr, fallback string) (string, error) {
+-		ep, err := parseParentEndpoint(addr, cfg.ParentProto)
+-		if err != nil {
+-			return "", err
+-		}
+-		ep.applyLuminati(cfg.Luminati)
+-		return ep.TransportType(fallback), nil
+-	})
++	jumper, err := utils.ParseParentJumper(cfg.Jumper, cfg.ParentType, cfg.ParentAddrs...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -208,11 +197,7 @@
+ 		cfg.UDPEnabled = true
+ 		cfg.UDPFixed = true
+ 	}
+-	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
+-	if err != nil {
+-		return nil, err
+-	}
+-	udpRoute := socksudp.Outbound{Jumper: jumper, Resolver: resolver}
++	udpRoute := socksudp.Outbound{Jumper: jumper, Resolver: utils.NewDNSResolverInterface(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)}
+ 	if cfg.UDPEnabled || cfg.UDPFixed || cfg.SSUDPEnabled {
+ 		if err := udpRoute.Validate(); err != nil {
+ 			return nil, err
+@@ -235,7 +220,6 @@
+ 	if err := s.bindSelector.Validate(); err != nil {
+ 		return nil, err
+ 	}
+-	s.loopGuard = utils.NewProxyLoopGuard(cfg.LocalBindIPs, s.bindSelector, s.resolver, cfg.Timeout)
+ 	keepGeoIP := false
+ 	defer func() {
+ 		if !keepGeoIP && s.geoIPReader != nil {
+@@ -357,7 +341,6 @@
+ 		TLSSingle:  s.cfg.LocalTLSSingle,
+ 		HTTP2Proxy: !s.cfg.Redir && !s.cfg.DisableHTTP,
+ 		WSCipher:   s.cfg.LocalWS,
+-		TCPSCipher: s.cfg.LocalTCPS,
+ 		Type:       s.cfg.LocalType,
+ 		CertFile:   s.cfg.CertFile,
+ 		KeyFile:    s.cfg.KeyFile,
+@@ -468,9 +451,14 @@
+ 			conn.Close()
+ 			continue
+ 		}
++		if !s.connLimit.TryAcquire() {
++			conn.Close()
++			continue
++		}
+ 		s.workers.Add(1)
+ 		go func() {
+ 			defer s.workers.Done()
++			defer s.connLimit.Release()
+ 			s.dispatch(ctx, conn)
+ 		}()
+ 	}
+@@ -654,18 +642,14 @@
+ 
+ 	if !s.access.Allow(host) {
+ 		_ = utils.WriteProxyStatus(conn, http.StatusForbidden)
+-		return
+-	}
+-	if !policy.AcquireServiceConn(user, s.connLimit) {
+ 		return
+ 	}
+-	defer s.connLimit.Release()
+ 	target := s.rewriter.Rewrite(host)
+ 	// WriteProxy addresses the original authority. A different dial target
+ 	// needs a tunnel so the origin can still receive the original Host.
+ 	forwardHTTP := target == host && utils.CanForwardHTTPProxyRequest(req)
+ 
+-	upstream, err := s.dialRequest(ctx, conn, target, policy, client, nil, forwardHTTP)
++	upstream, err := s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, client, nil, forwardHTTP)
+ 	if err != nil {
+ 		status := http.StatusBadGateway
+ 		if errors.Is(err, errMalformedClientAuth) {
+@@ -772,7 +756,7 @@
+ 		_ = utils.WriteFull(conn, []byte{0x05, 0xff})
+ 		return
+ 	}
+-	quota, ok := auth.AcquireConnQuota(user, srcIP, policy.TCPQuota(user), s.userLimit, s.ipLimit, s.keyRate)
++	quota, ok := auth.AcquireConnQuota(user, srcIP, policy, s.userLimit, s.ipLimit, s.keyRate)
+ 	if !ok {
+ 		if !client.present {
+ 			_ = utils.WriteFull(conn, []byte{0x05, 0xff})
+@@ -819,10 +803,6 @@
+ 			_ = writeSocksReply(conn, 0x02, nil)
+ 			return
+ 		}
+-		if !udpPolicy.AcquireServiceConn(user, s.connLimit) {
+-			return
+-		}
+-		defer s.connLimit.Release()
+ 		s.handleSocksUDPAssoc(ctx, conn, target, udpPolicy, client)
+ 		return
+ 	}
+@@ -838,14 +818,10 @@
+ 		_ = utils.WriteFull(conn, []byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+ 		return
+ 	}
+-	if !policy.AcquireServiceConn(user, s.connLimit) {
+-		return
+-	}
+-	defer s.connLimit.Release()
+ 	target = s.rewriter.Rewrite(target)
+ 
+ 	var bound net.Addr
+-	upstream, err := s.dialRequest(ctx, conn, target, policy, client, &bound, false)
++	upstream, err := s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, client, &bound, false)
+ 	if err != nil {
+ 		_ = utils.WriteFull(conn, []byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+ 		return
+@@ -932,10 +908,6 @@
+ 		_ = writeSocksReply(conn, 0x01, nil)
+ 		return
+ 	}
+-	if s.authn != nil {
+-		release := auth.TrackEstablishedTCP(client.user, conn.RemoteAddr().String(), policy, s.userLimit, s.ipLimit)
+-		defer release()
+-	}
+ 	defer relay.Unregister(id)
+ 	if err := writeSocksReply(conn, 0x00, endpoint); err != nil {
+ 		return
+@@ -959,7 +931,7 @@
+ }
+ 
+ func (s *Service) exchangeUDPDirect(ctx context.Context, target string, payload []byte, listenerAddr string, policy auth.Result) (string, []byte, error) {
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, target), policy)
++	source, err := s.effectiveLocalIP(listenerAddr, target, policy)
+ 	if err != nil {
+ 		return "", nil, err
+ 	}
+@@ -987,7 +959,7 @@
+ }
+ 
+ func (s *Service) exchangeUDPViaSocksParent(ctx context.Context, endpoint parentEndpoint, target string, payload []byte, listenerAddr string) (string, []byte, error) {
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, endpoint.Addr), auth.Result{})
++	source, err := s.effectiveLocalIP(listenerAddr, endpoint.Addr, auth.Result{})
+ 	if err != nil {
+ 		return "", nil, err
+ 	}
+@@ -1026,8 +998,7 @@
+ func (s *Service) parentTransport() transport.Options {
+ 	return transport.Options{
+ 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
+-		TCPSCipher: s.cfg.ParentTCPS,
+-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
++		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+ 		TLSSingle: s.cfg.ParentTLSSingle, EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
+ 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
+ 		Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper, Resolver: s.resolver,
+@@ -1099,13 +1070,9 @@
+ 		return
+ 	}
+ 	defer releasePolicy()
+-	if !policy.AcquireServiceConn("", s.connLimit) {
+-		return
+-	}
+-	defer s.connLimit.Release()
+ 	ctx, unregisterControl := s.control.RegisterContext(ctx, conn, "")
+ 	defer unregisterControl()
+-	upstream, err := s.dialRequest(ctx, conn, target, policy, proxyCredentials{}, nil, false)
++	upstream, err := s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, proxyCredentials{}, nil, false)
+ 	if err != nil {
+ 		utils.Warn("sps ss dial %s: %v", target, err)
+ 		return
+@@ -1161,13 +1128,9 @@
+ 		return
+ 	}
+ 	defer releasePolicy()
+-	if !policy.AcquireServiceConn("", s.connLimit) {
+-		return
+-	}
+-	defer s.connLimit.Release()
+ 	ctx, unregisterControl := s.control.RegisterContext(ctx, conn, "")
+ 	defer unregisterControl()
+-	upstream, err := s.dialRequest(ctx, conn, destination, policy, proxyCredentials{}, nil, false)
++	upstream, err := s.dialUpstream(ctx, destination, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, proxyCredentials{}, nil, false)
+ 	if err != nil {
+ 		utils.Warn("sps transparent dial %s: %v", destination, err)
+ 		return
+@@ -1348,9 +1311,7 @@
+ 	delivered := 0
+ 	defer func() { finish(delivered) }()
+ 	target = s.rewriter.Rewrite(target)
+-	policy, releasePolicy, ok := s.authenticateOpaqueRequest(auth.Request{
+-		Context: ctx, ClientAddr: clientAddr.String(), LocalAddr: localAddr.String(), Service: "socks",
+-	}, true)
++	policy, releasePolicy, ok := s.authenticateOpaque(ctx, clientAddr.String(), localAddr.String(), "", "socks")
+ 	if !ok {
+ 		return
+ 	}
+@@ -1374,33 +1335,30 @@
+ }
+ 
+ func (s *Service) authenticateOpaque(ctx context.Context, clientAddr, localAddr, target, service string) (auth.Result, func(), bool) {
+-	return s.authenticateOpaqueRequest(auth.Request{
+-		Context: ctx, ClientAddr: clientAddr, LocalAddr: localAddr, Target: target, Service: service,
+-	}, false)
+-}
+-
+-func (s *Service) authenticateOpaqueRequest(req auth.Request, datagram bool) (auth.Result, func(), bool) {
+ 	if s.authn == nil {
+ 		return auth.Result{}, func() {}, true
+ 	}
+ 	if !s.cfg.AuthNoUser {
+ 		return auth.Result{}, func() {}, false
+ 	}
+-	req.SrcIP, _, _ = net.SplitHostPort(req.ClientAddr)
+-	req.SPS = true
+-	result, err := auth.AuthenticateRequest(s.authn, req)
++	srcIP, _, _ := net.SplitHostPort(clientAddr)
++	result, err := auth.AuthenticateRequest(s.authn, auth.Request{
++		Context:    ctx,
++		SrcIP:      srcIP,
++		ClientAddr: clientAddr,
++		LocalAddr:  localAddr,
++		Target:     target,
++		Service:    service,
++		SPS:        true,
++	})
+ 	if err != nil || !result.OK {
+ 		return auth.Result{}, func() {}, false
+ 	}
+-	limits := result
+-	if !datagram {
+-		limits = result.TCPQuota("")
+-	}
+-	quota, ok := auth.AcquireConnQuota("", req.SrcIP, limits, s.userLimit, s.ipLimit, s.keyRate)
++	release, ok := s.acquirePolicy("", srcIP, result)
+ 	if !ok {
+ 		return auth.Result{}, func() {}, false
+ 	}
+-	return result, quota.Release, true
++	return result, release, true
+ }
+ 
+ func (s *Service) authenticateHTTP(ctx context.Context, conn net.Conn, target string, client proxyCredentials) (auth.Result, func(), bool) {
+@@ -1415,13 +1373,25 @@
+ 		_ = utils.WriteProxyStatus(conn, http.StatusProxyAuthRequired)
+ 		return auth.Result{}, func() {}, false
+ 	}
++	releaseUser, acquired := s.userLimit.Acquire(user, result.UserConns)
++	if !acquired {
++		_ = utils.WriteProxyStatus(conn, http.StatusTooManyRequests)
++		return auth.Result{}, func() {}, false
++	}
+ 	srcIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+-	quota, acquired := auth.AcquireConnQuota(user, srcIP, result.TCPQuota(user), s.userLimit, s.ipLimit, s.keyRate)
++	releaseIP, acquired := s.ipLimit.Acquire(srcIP, result.IPConns)
+ 	if !acquired {
++		releaseUser()
+ 		_ = utils.WriteProxyStatus(conn, http.StatusTooManyRequests)
+ 		return auth.Result{}, func() {}, false
+ 	}
+-	return result, quota.Release, true
++	if !s.keyRate.Allow("user:"+user, result.UserQPS) || !s.keyRate.Allow("ip:"+srcIP, result.IPQPS) {
++		releaseUser()
++		releaseIP()
++		_ = utils.WriteProxyStatus(conn, http.StatusTooManyRequests)
++		return auth.Result{}, func() {}, false
++	}
++	return result, func() { releaseUser(); releaseIP() }, true
+ }
+ 
+ func writeSocksReply(conn net.Conn, replyCode byte, bound net.Addr) error {
+@@ -1479,6 +1449,24 @@
+ 		return "", "", auth.Result{}, false
+ 	}
+ 	return username, password, result, true
++}
++
++func (s *Service) acquirePolicy(user, srcIP string, policy auth.Result) (func(), bool) {
++	releaseUser, ok := s.userLimit.Acquire(user, policy.UserConns)
++	if !ok {
++		return func() {}, false
++	}
++	releaseIP, ok := s.ipLimit.Acquire(srcIP, policy.IPConns)
++	if !ok {
++		releaseUser()
++		return func() {}, false
++	}
++	if !s.keyRate.Allow("user:"+user, policy.UserQPS) || !s.keyRate.Allow("ip:"+srcIP, policy.IPQPS) {
++		releaseUser()
++		releaseIP()
++		return func() {}, false
++	}
++	return func() { releaseUser(); releaseIP() }, true
+ }
+ 
+ func (s *Service) authenticateUDPAssociate(ctx context.Context, conn net.Conn, user, pass string, base auth.Result, quota *auth.ConnQuota) (auth.Result, bool) {
+@@ -1490,7 +1478,7 @@
+ 		quota.Release()
+ 		return auth.Result{}, false
+ 	}
+-	if !quota.ApplyUDP(result, base.UserQPS) {
++	if !quota.Apply(result) {
+ 		return auth.Result{}, false
+ 	}
+ 	return mergeAuthPolicy(base, result), true
+@@ -1570,19 +1558,10 @@
+ 	if selector == nil {
+ 		selector = utils.NewBindSelector(s.cfg.BindListen, s.cfg.BindIPs, s.cfg.BindRefresh)
+ 	}
+-	return selector.SelectForPeer(listenerAddr, peerAddr)
++	return selector.SelectForPeer(listenerAddr, cmp.Or(s.cfg.Jumper, peerAddr))
+ }
+ 
+-func (s *Service) dialRequest(ctx context.Context, conn net.Conn, target string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool) (net.Conn, error) {
+-	return utils.DialForProxyReply(conn, s.cfg.Timeout, func() (net.Conn, error) {
+-		return s.dialUpstream(ctx, target, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, client, bound, forwardHTTP)
+-	})
+-}
+-
+ func (s *Service) dialUpstream(ctx context.Context, target, clientAddr, listenerAddr string, policy auth.Result, client proxyCredentials, bound *net.Addr, forwardHTTP bool) (net.Conn, error) {
+-	if len(s.cfg.LocalBindIPs) != 0 && s.loopGuard.Matches(ctx, listenerAddr, target) {
+-		return nil, fmt.Errorf("refusing proxy loop to %s", target)
+-	}
+ 	// GeoIP/GeoSite: force direct if target matches the blocked country.
+ 	forceDirect := false
+ 	if s.balancer != nil && s.cfg.GeoCountry != "" && policy.Upstream == "" {
+@@ -1603,7 +1582,17 @@
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return s.loopGuard.DialDirectTCP(ctx, s.resolver, listenerAddr, target, source, s.cfg.Timeout)
++		dialer, err := transport.NewDialer(transport.Options{
++			Type:     "tcp",
++			Timeout:  s.cfg.Timeout,
++			LocalIP:  source,
++			Jumper:   s.cfg.Jumper,
++			Resolver: s.resolver,
++		})
++		if err != nil {
++			return nil, err
++		}
++		return dialer.Dial(ctx, target)
+ 	}
+ 	upAddr, up, err := s.balancer.SelectParent(policy.Upstream, clientAddr, target)
+ 	if err != nil {
+@@ -1613,7 +1602,7 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, endpoint.Addr), auth.Result{})
++	source, err := s.effectiveLocalIP(listenerAddr, endpoint.Addr, auth.Result{})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1733,13 +1722,6 @@
+ 
+ func (ep parentEndpoint) acceptsClientCredentials() bool {
+ 	return ep.Proto == "http" || ep.Proto == "socks"
+-}
+-
+-func (ep *parentEndpoint) applyLuminati(force bool) {
+-	ep.luminati = ep.luminati || force
+-	if ep.luminati {
+-		ep.Proto = "http"
+-	}
+ }
+ 
+ // Only a parent selected from -P is eligible for the client credential row
+@@ -1760,7 +1742,10 @@
+ 			ep.proxyCredentials = client
+ 		}
+ 	}
+-	ep.applyLuminati(s.cfg.Luminati)
++	ep.luminati = ep.luminati || s.cfg.Luminati
++	if ep.luminati {
++		ep.Proto = "http"
++	}
+ 	if ep.present && ep.Proto == "socks" && (ep.user == "" || ep.pass == "") {
+ 		return parentEndpoint{}, fmt.Errorf("SOCKS5 requires a nonempty username and password")
+ 	}
+--- a/services/tcp/service.go
++++ b/services/tcp/service.go
+@@ -19,10 +19,8 @@
+ 
+ // Config holds parameters for the TCP proxy service.
+ type Config struct {
+-	LocalTLSSingle    bool
++	LocalTLSSingle bool
+ 	LocalWS, ParentWS utils.WSCipherConfig
+-	LocalTCPS         utils.StreamCipherConfig
+-	ParentTCPS        utils.StreamCipherConfig
+ 	LocalAddrs       []string
+ 	LocalType        string // tcp | tls
+ 	IsTLS            bool   // local side TLS (alternative flag)
+@@ -149,7 +147,6 @@
+ 	lOpts := transport.Options{
+ 		TLSSingle: s.cfg.LocalTLSSingle,
+ 		WSCipher: s.cfg.LocalWS,
+-		TCPSCipher: s.cfg.LocalTCPS,
+ 		Type:       localType,
+ 		CertFile:   s.cfg.CertFile,
+ 		KeyFile:    s.cfg.KeyFile,
+@@ -301,8 +298,7 @@
+ func (s *Service) parentTransport() transport.Options {
+ 	return transport.Options{
+ 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
+-		TCPSCipher: s.cfg.ParentTCPS,
+-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
++		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+ 		EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
+ 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
+ 		Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper,
+--- a/services/tunnel/direct.go
++++ b/services/tunnel/direct.go
+@@ -175,7 +175,7 @@
+ 	stopIncoming chan struct{}
+ 	nextStream   uint32 // next correlated stream in this generation
+ 	mu           sync.Mutex
+-	active       int // live streams plus allocations doing control or data I/O
++	active       int
+ 	retired      bool
+ 	nativeTarget string
+ 	unconfirmed  int
+@@ -246,7 +246,7 @@
+ 	once        sync.Once
+ }
+ 
+-func (l *directLink) reserveHandoff(target string) (<-chan struct{}, error) {
++func (l *directLink) pendingHandoff(target string) (<-chan struct{}, error) {
+ 	l.mu.Lock()
+ 	defer l.mu.Unlock()
+ 	if l.retired {
+@@ -255,20 +255,9 @@
+ 	if l.unconfirmed != 0 && l.nativeTarget != target {
+ 		return l.handedOff, nil
+ 	}
+-	l.active++
+ 	return nil, nil
+ }
+ 
+-func (l *directLink) releaseRef() {
+-	l.mu.Lock()
+-	l.active--
+-	last := l.active == 0 && l.retired
+-	l.mu.Unlock()
+-	if last {
+-		_ = l.Close()
+-	}
+-}
+-
+ func (l *directLink) stream(s *smux.Stream, nativeTarget string) *directStream {
+ 	l.mu.Lock()
+ 	l.active++
+@@ -320,7 +309,14 @@
+ 	s.once.Do(func() {
+ 		s.finishHandoff(false)
+ 		_ = s.Conn.Close()
+-		s.link.releaseRef()
++		l := s.link
++		l.mu.Lock()
++		l.active--
++		last := l.active == 0 && l.retired
++		l.mu.Unlock()
++		if last {
++			_ = l.Close()
++		}
+ 	})
+ 	return nil
+ }
+@@ -356,67 +352,47 @@
+ 	return "p2t:" + address
+ }
+ 
+-type directAdmission struct {
+-	slot *directPeer
+-	pool *bridgePool
+-	link *directLink // holds a setup reference if reusing a data session
+-}
+-
+-func (s *Server) endedAutoRegistration(link *directLink, openErr error) bool {
+-	if !s.autoServerID || link == nil || link.registration == nil {
+-		return false
+-	}
+-	return link.registration.IsClosed() || terminalMuxOpenError(openErr)
+-}
+-
+-func (s *Server) acquireDirect(ctx context.Context, pool *bridgePool, peer, target string) (directAdmission, error) {
++func (s *Server) acquireDirect(ctx context.Context, peer, target string) (*directPeer, *bridgePool, error) {
+ 	key := directPeerKey{peer: peer}
+ 	dest := directPeerKey{peer: peer, target: target}
+ 	routePool := s.nativeRoutes[dest]
++	var alternate *bridgePool
+ 	if routePool != nil {
+ 		s.peers.mu.Lock()
+ 		if s.peers.slots[dest] != nil {
+-			key, pool = dest, routePool
++			key, alternate = dest, routePool
+ 		}
+ 		s.peers.mu.Unlock()
+ 	}
+ 	for {
+ 		slot, err := s.peers.acquire(ctx, key)
+ 		if err != nil {
+-			return directAdmission{}, err
++			return nil, nil, err
+ 		}
+ 		l := slot.link
+-		admission := directAdmission{slot: slot, pool: pool}
+-		if l == nil || l.IsClosed() || s.endedAutoRegistration(l, nil) {
+-			return admission, nil
++		if l == nil || l.IsClosed() || l.token != "" {
++			return slot, alternate, nil
+ 		}
+-		pending, err := l.reserveHandoff(target)
++		pending, err := l.pendingHandoff(target)
+ 		if pending == nil && err == nil {
+-			admission.link = l
+-			return admission, nil
++			return slot, alternate, nil
+ 		}
+ 		s.peers.release(slot, l)
+-		// Native handlers for one server ID share an anonymous AcceptStream
+-		// queue. A silent origin can have read the request while the server
+-		// still has exactly the same evidence as for a stream waiting in it.
++		// v15.2 selects a queue by server ID. Give the destination its own
++		// registration when a different native target has not taken its stream.
+ 		if key != dest && routePool != nil {
+-			key, pool = dest, routePool
++			key, alternate = dest, routePool
+ 			continue
+ 		}
+ 		if err != nil || !s.cfg.P2POnly {
+-			return directAdmission{}, errNativeHandoff
++			return nil, nil, errNativeHandoff
+ 		}
+ 		// A silent origin must not block new streams to its own destination.
+-		var registrationDone <-chan struct{}
+-		if s.autoServerID && l.registration != nil {
+-			registrationDone = l.registration.CloseChan()
+-		}
+ 		select {
+ 		case <-pending:
+ 		case <-l.CloseChan():
+-		case <-registrationDone:
+ 		case <-ctx.Done():
+-			return directAdmission{}, ctx.Err()
++			return nil, nil, ctx.Err()
+ 		}
+ 	}
+ }
+@@ -425,19 +401,18 @@
+ 	ctx, cancel := context.WithTimeout(parent, s.timeout())
+ 	defer cancel()
+ 	target := directTarget(proto == "udp", route.TargetAddr)
+-	admission, err := s.acquireDirect(ctx, pool, route.ClientKey, target)
++	slot, alternate, err := s.acquireDirect(ctx, route.ClientKey, target)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	slot, pool, link := admission.slot, admission.pool, admission.link
++	link := slot.link
+ 	defer func() { s.peers.release(slot, link) }()
+-	if link != nil {
+-		// stream takes its own reference before this setup reference is released.
+-		defer link.releaseRef()
++	if alternate != nil {
++		pool = alternate
+ 	}
+ 	var control *smux.Stream
+ 	var registration *smux.Session
+-	if link != nil && link.registration != nil {
++	if link != nil && !link.IsClosed() && link.registration != nil {
+ 		// Replacing or rotating the registration also changes the control queue.
+ 		// Keep the old data streams alive, but never put an anonymous SYN on
+ 		// their session on the strength of a header sent on a new registration.
+@@ -445,64 +420,22 @@
+ 		control, err = openMuxStream(ctx, registration, pool.workers)
+ 		if err != nil {
+ 			link.retire()
+-			if ctx.Err() != nil || !s.endedAutoRegistration(link, err) {
+-				return nil, err
+-			}
+-			link = nil
+ 		}
+-	}
+-	mapping := pool.directMapping.Load()
+-	if link == nil && (mapping != nil || s.endedAutoRegistration(slot.link, err)) {
+-		// The old anonymous queue may still serve live streams. Even a failed
+-		// discovery may have completed at the peer, so give every subsequent
+-		// full discovery a fresh mapping until a data session can be reused.
+-		link = slot.link
+-		if err := ctx.Err(); err != nil {
+-			return nil, err
+-		}
+-		mapping, err = pool.replaceNativeMapping()
+-		if err != nil {
+-			return nil, err
+-		}
+-		link = nil
+-		defer func() {
+-			if link == nil {
+-				mapping.stop()
+-				return
+-			}
+-			dataDone := link.CloseChan()
+-			s.peers.workers.Go(func() {
+-				select {
+-				case <-dataDone:
+-					mapping.stop()
+-				case <-mapping.pool.lifetime.Done():
+-				}
+-			})
+-		}()
+-	}
+-	if mapping != nil {
+-		pool = mapping.pool
+-	}
+-	if control == nil {
++	} else {
+ 		control, registration, err = pool.openRegistered(ctx)
+-		if err != nil {
+-			return nil, err
+-		}
+ 	}
++	if err != nil {
++		return nil, err
++	}
+ 	defer control.Close()
+ 	deadline, _ := ctx.Deadline()
+ 	_ = control.SetDeadline(deadline)
+-	if link == nil {
++	if link == nil || link.IsClosed() {
+ 		id, err := newTunnelID()
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 		token := pairedIDPrefix + id[:24]
+-		if s.autoServerID && mapping == nil {
+-			// Remember the exposed ID even if setup fails or the data session
+-			// disappears before we next inspect its control registration.
+-			pool.directMapping.Store(&nativeMapping{pool: pool})
+-		}
+ 		if err := writeFields(control, nil, token+"00000000", target, pool.serverID); err != nil {
+ 			return nil, err
+ 		}
+@@ -517,7 +450,6 @@
+ 		}
+ 		link = s.peers.track(slot.key, session, token, false)
+ 		link.registration = registration
+-		// The ping/pong on the first stream binds it to this discovery.
+ 		return link.stream(first, ""), nil
+ 	}
+ 
+--- a/services/tunnel/service.go
++++ b/services/tunnel/service.go
+@@ -547,16 +547,9 @@
+ type bridgeSlot struct {
+ 	mu      sync.Mutex
+ 	session *smux.Session
+-}
+-
+-type nativeMapping struct {
+-	pool *bridgePool
+-	stop context.CancelFunc // nil for the original registration shared with relay
+ }
+ 
+ type bridgePool struct {
+-	directMapping atomic.Pointer[nativeMapping] // most recent automatic mapping selected for direct discovery
+-
+ 	next     atomic.Uint64
+ 	slots    []bridgeSlot
+ 	key      string
+@@ -565,25 +558,6 @@
+ 	server   *Server
+ 	workers  *sync.WaitGroup
+ 	lifetime context.Context
+-}
+-
+-// A recovery registration belongs only to direct discovery for this peer slot.
+-// The original pool continues to carry ordinary relay traffic.
+-func (pool *bridgePool) replaceNativeMapping() (*nativeMapping, error) {
+-	id, err := newTunnelID()
+-	if err != nil {
+-		return nil, err
+-	}
+-	lifetime, stop := context.WithCancel(pool.lifetime)
+-	replacement := &bridgePool{
+-		slots: make([]bridgeSlot, 1), key: pool.key, serverID: id,
+-		dialer: pool.dialer, server: pool.server, workers: pool.workers, lifetime: lifetime,
+-	}
+-	mapping := &nativeMapping{pool: replacement, stop: stop}
+-	if old := pool.directMapping.Swap(mapping); old != nil && old.stop != nil {
+-		old.stop()
+-	}
+-	return mapping, nil
+ }
+ 
+ // A registration that only opens streams still needs to observe remote EOF.
+@@ -604,12 +578,6 @@
+ func (pool *bridgePool) open(ctx context.Context) (*smux.Stream, error) {
+ 	stream, _, err := pool.openRegistered(ctx)
+ 	return stream, err
+-}
+-
+-// smux OpenStream also reports session read/write failures before CloseChan
+-// closes. Its local SYN timeout and stream-ID exhaustion do not prove EOF.
+-func terminalMuxOpenError(err error) bool {
+-	return err != nil && !errors.Is(err, smux.ErrTimeout) && !errors.Is(err, smux.ErrGoAway)
+ }
+ 
+ func (pool *bridgePool) openRegistered(ctx context.Context) (*smux.Stream, *smux.Session, error) {
+@@ -623,7 +591,7 @@
+ 		if err == nil {
+ 			return stream, sess, nil
+ 		}
+-		if ctx.Err() != nil || !terminalMuxOpenError(err) {
++		if ctx.Err() != nil || errors.Is(err, smux.ErrTimeout) || errors.Is(err, smux.ErrGoAway) {
+ 			return nil, nil, err
+ 		}
+ 		// A terminal read can race the registration's EOF watcher. At this
+--- a/transport/encrypt.go
++++ b/transport/encrypt.go
+@@ -4,42 +4,13 @@
+ 	"context"
+ 	"crypto/aes"
+ 	"crypto/sha256"
+-	"fmt"
+ 	"net"
+-	"strings"
+ 
+ 	"goproxy/ss"
+-	"goproxy/utils"
+ 
+ 	"golang.org/x/crypto/pbkdf2"
+ )
+ 
+-// ValidStreamCipherMethod reports whether WS and TCPS support the named v15.2 cipher.
+-func ValidStreamCipherMethod(method string) bool {
+-	switch strings.ToLower(strings.TrimSpace(method)) {
+-	case "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+-		"des-cfb", "bf-cfb", "cast5-cfb", "rc4-md5", "rc4-md5-6", "chacha20", "chacha20-ietf":
+-		return true
+-	}
+-	return false
+-}
+-
+-func proxyStreamCipher(cfg utils.StreamCipherConfig, transport string) (*ss.CipherSpec, error) {
+-	method := strings.TrimSpace(cfg.Method)
+-	if method == "" {
+-		method = DefaultWSMethod
+-	}
+-	if !ValidStreamCipherMethod(method) {
+-		return nil, fmt.Errorf("unsupported %s cipher method", transport)
+-	}
+-	password := cfg.Password
+-	if password == "" {
+-		password = DefaultWSPassword
+-	}
+-	spec, err := ss.NewCipherSpec(method, password)
+-	return &spec, err
+-}
+-
+ // Public wire constant from GoProxy conncrypt. Both boundary newlines are
+ // part of the salt. Changing it makes -z/-Z incompatible with v15.2.
+ const conncryptSalt = `
+--- a/transport/transport.go
++++ b/transport/transport.go
+@@ -1,5 +1,5 @@
+ // Package transport provides transport-layer abstractions for proxy services.
+-// Supported transports: tcp, tcps, tls, kcp, ssh, ws, wss, h2c, h2 and quic.
++// Supported transports: tcp, tls, kcp, ssh, ws (websocket), h2c (HTTP/2 cleartext), h2 (HTTP/2 TLS).
+ // Wrappers: encrypt (AES256), compress (snappy).
+ package transport
+ 
+@@ -53,8 +53,6 @@
+ 	WSPath string
+ 	WSTLS  bool
+ 
+-	TCPSCipher utils.StreamCipherConfig
+-
+ 	// Wrappers
+ 	Compress   bool
+ 	EncryptKey string
+@@ -80,11 +78,15 @@
+ // WithUpstream applies the same per-parent settings to active checks and
+ // application connections. Certificate and key references are independent.
+ func (opts Options) WithUpstream(ep utils.UpstreamEndpoint) Options {
+-	opts.Type = ep.TransportType(opts.Type)
+-	opts.WSCipher = opts.WSCipher.WithQuery(ep.RawQuery)
+-	if opts.Type == "tcps" {
+-		opts.TCPSCipher = opts.TCPSCipher.WithTCPSQuery(ep.RawQuery)
++	switch {
++	case ep.Proto == "h2" || ep.Proto == "h2c":
++		opts.Type = ep.Proto
++	case ep.Transport != "":
++		opts.Type = ep.Transport
++	case ep.TLS:
++		opts.Type = "tls"
+ 	}
++	opts.WSCipher = opts.WSCipher.WithQuery(ep.RawQuery)
+ 	if ep.TLSModeSet || ep.TLSSingle {
+ 		opts.TLSSingle = ep.TLSSingle
+ 	}
+@@ -133,12 +135,6 @@
+ 	switch opts.Type {
+ 	case "tcp", "", "h2c":
+ 		base = tcp
+-	case "tcps":
+-		spec, err := proxyStreamCipher(opts.TCPSCipher, "TCPS")
+-		if err != nil {
+-			return nil, err
+-		}
+-		base = &encryptDialer{inner: tcp, spec: *spec}
+ 	case "tls", "h2":
+ 		base, err = newTLSDialer(opts, tcp)
+ 		if err != nil {
+@@ -186,12 +182,6 @@
+ 	switch opts.Type {
+ 	case "tcp", "":
+ 		base = &tcpListener{}
+-	case "tcps":
+-		spec, err := proxyStreamCipher(opts.TCPSCipher, "TCPS")
+-		if err != nil {
+-			return nil, err
+-		}
+-		base = &encryptListener{inner: &tcpListener{}, spec: *spec}
+ 	case "tls":
+ 		base, err = newTLSListener(opts)
+ 		if err != nil {
+--- a/transport/ws.go
++++ b/transport/ws.go
+@@ -109,7 +109,24 @@
+ }
+ 
+ func webSocketCipher(cfg utils.WSCipherConfig) (*ss.CipherSpec, error) {
+-	return proxyStreamCipher(cfg, "WebSocket")
++	method := strings.ToLower(strings.TrimSpace(cfg.Method))
++	if method == "" {
++		method = DefaultWSMethod
++	}
++	password := cfg.Password
++	if password == "" {
++		password = DefaultWSPassword
++	}
++	// The WS transport and the Shadowsocks listener accept different sets
++	// of algorithms in v15.2.
++	switch method {
++	case "aes-128-cfb", "aes-192-cfb", "aes-256-cfb", "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
++		"des-cfb", "bf-cfb", "cast5-cfb", "rc4-md5", "rc4-md5-6", "chacha20", "chacha20-ietf":
++	default:
++		return nil, errors.New("unsupported WebSocket cipher method")
++	}
++	spec, err := ss.NewCipherSpec(method, password)
++	return &spec, err
+ }
+ 
+ type wsListener struct {
+--- a/utils/concurrent.go
++++ b/utils/concurrent.go
+@@ -16,14 +16,6 @@
+ 	return &ConcurrentLimiter{limit: limit}
+ }
+ 
+-// Track counts a connection already admitted under a more specific limit.
+-// Later calls to TryAcquire see this connection until Release.
+-func (l *ConcurrentLimiter) Track() {
+-	if l != nil && l.limit > 0 {
+-		l.current.Add(1)
+-	}
+-}
+-
+ func (l *ConcurrentLimiter) TryAcquire() bool {
+ 	if l == nil || l.limit <= 0 {
+ 		return true
+--- a/utils/connrate.go
++++ b/utils/connrate.go
+@@ -1,7 +1,6 @@
+ package utils
+ 
+ import (
+-	"math"
+ 	"sync"
+ 	"time"
+ )
+@@ -28,8 +27,8 @@
+ 	return ok
+ }
+ 
+-// AllowWithOrdinal counts each attempt with a positive limit, including refusals.
+-// An admitted connection can reuse its position for a second authentication.
++// AllowWithOrdinal returns the admission's position in this key's current
++// second so that a second authentication of the same connection can reuse it.
+ func (l *KeyedConnRateLimiter) AllowWithOrdinal(key string, limit int64) (int64, bool) {
+ 	if l == nil || limit <= 0 {
+ 		return 0, true
+@@ -41,16 +40,11 @@
+ 		l.counts = make(map[string]int64)
+ 		l.second = now
+ 	}
+-	count := l.counts[key]
+-	if count == math.MaxInt64 {
++	if l.counts[key] >= limit {
+ 		return 0, false
+ 	}
+-	count++
+-	l.counts[key] = count
+-	if count > limit {
+-		return 0, false
+-	}
+-	return count, true
++	l.counts[key]++
++	return l.counts[key], true
+ }
+ 
+ func NewConnRateLimiter(limit int64) *ConnRateLimiter {
+--- a/utils/dnsresolver.go
++++ b/utils/dnsresolver.go
+@@ -18,10 +18,7 @@
+ 	"golang.org/x/net/idna"
+ )
+ 
+-const (
+-	maxDNSCacheEntries = 4096
+-	dnsQueryTimeout    = 3 * time.Second
+-)
++const maxDNSCacheEntries = 4096
+ 
+ var errDNSNoRecords = errors.New("no address records")
+ 
+@@ -43,14 +40,6 @@
+ 	return NewDNSResolverInterface(servers, ttl, "")
+ }
+ 
+-func NewProxyDNSResolver(servers []string, ttl time.Duration, interfaceName string) (*DNSResolver, error) {
+-	r := NewDNSResolverInterface(servers, ttl, interfaceName)
+-	if r == nil && strings.TrimSpace(interfaceName) != "" {
+-		return nil, errors.New("--dns-address is required by --dns-interface")
+-	}
+-	return r, nil
+-}
+-
+ func NewDNSResolverInterface(servers []string, ttl time.Duration, interfaceName string) *DNSResolver {
+ 	var clean []string
+ 	for _, server := range servers {
+@@ -72,10 +61,6 @@
+ }
+ 
+ func (r *DNSResolver) Resolve(ctx context.Context, host string) ([]net.IP, error) {
+-	return r.resolve(ctx, host, dnsQueryTimeout)
+-}
+-
+-func (r *DNSResolver) resolve(ctx context.Context, host string, timeout time.Duration) ([]net.IP, error) {
+ 	if r == nil {
+ 		return nil, fmt.Errorf("nil resolver")
+ 	}
+@@ -101,16 +86,13 @@
+ 	if len(r.servers) == 0 {
+ 		return nil, fmt.Errorf("no DNS servers configured for %s", host)
+ 	}
+-	if timeout <= 0 || timeout > dnsQueryTimeout {
+-		timeout = dnsQueryTimeout
+-	}
+ 	var answers [2][]net.IP
+ 	var causes [2]error
+ 	var queries sync.WaitGroup
+ 	for i, typ := range [...]uint16{dns.TypeA, dns.TypeAAAA} {
+ 		queries.Go(func() {
+ 			index := (r.nextServer.Add(1) - 1) % uint64(len(r.servers))
+-			answers[i], causes[i] = queryDNSAddresses(ctx, key, typ, r.servers[index], r.interfaceName, timeout)
++			answers[i], causes[i] = queryDNSAddresses(ctx, key, typ, r.servers[index], r.interfaceName)
+ 		})
+ 	}
+ 	queries.Wait()
+@@ -123,8 +105,8 @@
+ 	ips := append(answers[0], answers[1]...)
+ 	now := time.Now()
+ 	current, known := r.cache[key]
+-	// Keep a concurrent refresh unless it was empty and this lookup found addresses.
+-	if now.Before(current.expire) && (len(current.ips) != 0 || len(ips) == 0) {
++	// Another lookup may have published an answer, including an empty one.
++	if now.Before(current.expire) {
+ 		return current.result(key)
+ 	}
+ 	if len(ips) == 0 {
+@@ -145,48 +127,9 @@
+ 	return r.ResolveAddrFrom(ctx, addr, "")
+ }
+ 
+-// DialDirectTCP uses custom DNS for a proxy's final destination. If that
+-// lookup supplies no usable address, v15.2 dials the original authority.
+-func (r *DNSResolver) DialDirectTCP(ctx context.Context, target, localIP string, timeout time.Duration) (net.Conn, error) {
+-	if ctx == nil {
+-		ctx = context.Background()
+-	}
+-	if timeout <= 0 {
+-		timeout = 10 * time.Second
+-	}
+-	addr, lookupErr := r.ResolveAddrFromTimeout(ctx, target, localIP, timeout)
+-	if lookupErr == nil {
+-		return DialTCPFrom(ctx, addr, localIP, timeout)
+-	}
+-	if err := ctx.Err(); err != nil {
+-		return nil, err
+-	}
+-	if _, err := SourceIP(localIP); err != nil {
+-		return nil, err
+-	}
+-	host, _, err := net.SplitHostPort(target)
+-	if err != nil {
+-		return nil, lookupErr
+-	}
+-	if _, err := normalizeDNSName(host); err != nil {
+-		return nil, lookupErr
+-	}
+-	conn, err := DialTCPFrom(ctx, target, localIP, timeout)
+-	if err != nil {
+-		return nil, errors.Join(lookupErr, err)
+-	}
+-	return conn, nil
+-}
+-
+ // ResolveAddrFrom restricts custom DNS answers to the configured source
+ // family. Without a custom resolver the net.Dialer selects its own address.
+ func (r *DNSResolver) ResolveAddrFrom(ctx context.Context, addr, localIP string) (string, error) {
+-	return r.ResolveAddrFromTimeout(ctx, addr, localIP, dnsQueryTimeout)
+-}
+-
+-// ResolveAddrFromTimeout bounds each DNS exchange. If only one family times out,
+-// the other family's answer remains usable while the caller's context is live.
+-func (r *DNSResolver) ResolveAddrFromTimeout(ctx context.Context, addr, localIP string, timeout time.Duration) (string, error) {
+ 	if r == nil {
+ 		return addr, nil
+ 	}
+@@ -201,7 +144,7 @@
+ 			return "", fmt.Errorf("invalid source IP: %w", err)
+ 		}
+ 	}
+-	ip, err := r.resolveIPForSource(ctx, host, source, timeout)
++	ip, err := r.resolveIPForSource(ctx, host, source)
+ 	if err != nil {
+ 		return "", err
+ 	}
+@@ -221,14 +164,14 @@
+ 	if host == "" || port == 0 {
+ 		return netip.AddrPort{}, fmt.Errorf("UDP destination requires a host and nonzero port")
+ 	}
+-	ip, err := r.resolveIPForSource(ctx, host, source, dnsQueryTimeout)
++	ip, err := r.resolveIPForSource(ctx, host, source)
+ 	if err != nil {
+ 		return netip.AddrPort{}, err
+ 	}
+ 	return netip.AddrPortFrom(ip, uint16(port)), nil
+ }
+ 
+-func (r *DNSResolver) resolveIPForSource(ctx context.Context, host string, source netip.Addr, timeout time.Duration) (netip.Addr, error) {
++func (r *DNSResolver) resolveIPForSource(ctx context.Context, host string, source netip.Addr) (netip.Addr, error) {
+ 	var ips []netip.Addr
+ 	if ip, err := netip.ParseAddr(host); err == nil {
+ 		ips = []netip.Addr{ip}
+@@ -238,7 +181,7 @@
+ 			return netip.Addr{}, err
+ 		}
+ 	} else {
+-		answers, err := r.resolve(ctx, host, timeout)
++		answers, err := r.Resolve(ctx, host)
+ 		if err != nil {
+ 			return netip.Addr{}, err
+ 		}
+@@ -290,14 +233,14 @@
+ 	return out
+ }
+ 
+-func queryDNSAddresses(ctx context.Context, host string, typ uint16, server, interfaceName string, timeout time.Duration) ([]net.IP, error) {
++func queryDNSAddresses(ctx context.Context, host string, typ uint16, server, interfaceName string) ([]net.IP, error) {
+ 	var request dns.Msg
+ 	request.SetQuestion(dns.Fqdn(host), typ)
+ 	wire, err := request.Pack()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	reply, err := exchangeProxyDNS(ctx, wire, server, timeout, interfaceName)
++	reply, err := ExchangeDirectDNS(ctx, wire, server, 3*time.Second, interfaceName)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%s at %s: %w", dns.Type(typ), server, err)
+ 	}
+--- a/utils/dnswire.go
++++ b/utils/dnswire.go
+@@ -16,33 +16,29 @@
+ // ExchangeDirectDNS asks a particular resolver, retrying a truncated UDP
+ // answer over TCP to the same endpoint within the original query deadline.
+ func ExchangeDirectDNS(ctx context.Context, query []byte, server string, timeout time.Duration, interfaceName string) ([]byte, error) {
+-	dial := (&net.Dialer{}).DialContext
++	if len(query) < 12 || len(query) > 65535 {
++		return nil, fmt.Errorf("invalid DNS query size %d", len(query))
++	}
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	var localIP net.IP
+ 	if interfaceName != "" {
+-		ip, err := InterfaceLocalIP(interfaceName, server)
++		var err error
++		localIP, err = InterfaceLocalIP(interfaceName, server)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+-			var d net.Dialer
++	}
++	exchange := func(network string) ([]byte, error) {
++		var d net.Dialer
++		if localIP != nil {
+ 			if network == "udp" {
+-				d.LocalAddr = &net.UDPAddr{IP: ip}
++				d.LocalAddr = &net.UDPAddr{IP: localIP}
+ 			} else {
+-				d.LocalAddr = &net.TCPAddr{IP: ip}
++				d.LocalAddr = &net.TCPAddr{IP: localIP}
+ 			}
+-			return d.DialContext(ctx, network, addr)
+ 		}
+-	}
+-	return exchangeDirectDNS(ctx, query, server, timeout, dial)
+-}
+-
+-func exchangeDirectDNS(ctx context.Context, query []byte, server string, timeout time.Duration, dial func(context.Context, string, string) (net.Conn, error)) ([]byte, error) {
+-	if len(query) < 12 || len(query) > 65535 {
+-		return nil, fmt.Errorf("invalid DNS query size %d", len(query))
+-	}
+-	ctx, cancel := context.WithTimeout(ctx, timeout)
+-	defer cancel()
+-	exchange := func(network string) ([]byte, error) {
+-		c, err := dial(ctx, network, server)
++		c, err := d.DialContext(ctx, network, server)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+--- a/utils/dnswire_linux.go
++++ /dev/null
+@@ -1,26 +0,0 @@
+-package utils
+-
+-import (
+-	"context"
+-	"net"
+-	"syscall"
+-	"time"
+-
+-	"golang.org/x/sys/unix"
+-)
+-
+-func exchangeProxyDNS(ctx context.Context, query []byte, server string, timeout time.Duration, iface string) ([]byte, error) {
+-	var d net.Dialer
+-	if iface != "" {
+-		d.Control = func(_, _ string, c syscall.RawConn) error {
+-			return c.Control(func(fd uintptr) {
+-				// The release still queries the configured DNS server on the
+-				// ordinary route when the kernel cannot bind this socket.
+-				if err := unix.BindToDevice(int(fd), iface); err != nil {
+-					Debug("DNS interface %q: %v", iface, err)
+-				}
+-			})
+-		}
+-	}
+-	return exchangeDirectDNS(ctx, query, server, timeout, d.DialContext)
+-}
+--- a/utils/dnswire_other.go
++++ /dev/null
+@@ -1,17 +0,0 @@
+-//go:build !linux
+-
+-package utils
+-
+-import (
+-	"context"
+-	"runtime"
+-	"time"
+-)
+-
+-func exchangeProxyDNS(ctx context.Context, query []byte, server string, timeout time.Duration, iface string) ([]byte, error) {
+-	// The Darwin v15.2 outbound resolver lets the OS route its sockets.
+-	if runtime.GOOS == "darwin" {
+-		iface = ""
+-	}
+-	return ExchangeDirectDNS(ctx, query, server, timeout, iface)
+-}
+--- a/utils/io.go
++++ b/utils/io.go
+@@ -1,33 +1,10 @@
+ package utils
+ 
+ import (
+-	"errors"
+ 	"fmt"
+ 	"io"
+-	"net"
+-	"time"
+ )
+ 
+-// DialForProxyReply is called after the client has supplied its complete
+-// request. DNS and outbound handshakes have their own timeouts. An inbound
+-// HTTP/2 stream can close permanently if its idle handshake timer fires here.
+-func DialForProxyReply(client net.Conn, timeout time.Duration, dial func() (net.Conn, error)) (net.Conn, error) {
+-	if err := client.SetDeadline(time.Time{}); err != nil {
+-		return nil, err
+-	}
+-	upstream, dialErr := dial()
+-	if timeout <= 0 {
+-		timeout = 10 * time.Second
+-	}
+-	if err := client.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+-		if upstream != nil {
+-			_ = upstream.Close()
+-		}
+-		return nil, errors.Join(dialErr, err)
+-	}
+-	return upstream, dialErr
+-}
+-
+ // WriteFull writes the complete buffer or returns an error.
+ func WriteFull(w io.Writer, data []byte) error {
+ 	for len(data) > 0 {
+--- a/utils/jumper.go
++++ b/utils/jumper.go
+@@ -23,18 +23,9 @@
+ // ParseParentJumper checks the selected carrier before a service starts any
+ // listeners or probes. A jumper CONNECT creates a byte stream, not a UDP socket.
+ func ParseParentJumper(raw, parentType string, parents ...string) (*url.URL, error) {
+-	return ParseJumperForUpstreams(raw, parentType, parents, nil)
+-}
+-
+-// ParseJumperForUpstreams checks each configured parent's effective transport.
+-// Services that override the URL's protocol can supply their own carrier selection.
+-func ParseJumperForUpstreams(raw, parentType string, parents []string, carrierFor func(addr, fallback string) (string, error)) (*url.URL, error) {
+ 	if raw == "" {
+ 		return nil, nil
+ 	}
+-	if carrierFor == nil {
+-		carrierFor = upstreamJumperCarrier
+-	}
+ 	validate := func(carrier string) error {
+ 		switch carrier {
+ 		case "", "tcp", "tls", "ws", "wss", "h2", "h2c":
+@@ -43,35 +34,29 @@
+ 			return fmt.Errorf("--jumper does not support parent transport %q", carrier)
+ 		}
+ 	}
+-	hasParent := false
++	if err := validate(parentType); err != nil {
++		return nil, err
++	}
+ 	for _, parent := range parents {
+-		addr, _ := SplitUpstreamWeight(parent)
+-		if strings.TrimSpace(addr) == "" { // The load balancer also skips empty entries.
++		if !strings.Contains(parent, "?") {
+ 			continue
+ 		}
+-		hasParent = true
+-		carrier, err := carrierFor(addr, parentType)
+-		if err != nil {
+-			return nil, err
+-		}
+-		if err := validate(carrier); err != nil {
+-			return nil, err
++		if !hasUpstreamScheme(parent) {
++			parent = "//" + parent
+ 		}
+-	}
+-	if !hasParent {
+-		if err := validate(parentType); err != nil {
++		endpoint, err := url.Parse(parent)
++		if err != nil {
++			return nil, fmt.Errorf("invalid upstream URL")
++		}
++		values, err := url.ParseQuery(endpoint.RawQuery)
++		if err != nil {
++			return nil, fmt.Errorf("invalid upstream query encoding")
++		}
++		if err := validate(strings.TrimSpace(values.Get("parent-type"))); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+ 	return ParseJumperURL(raw)
+-}
+-
+-func upstreamJumperCarrier(addr, fallback string) (string, error) {
+-	ep, err := ParseUpstreamEndpoint(addr, "")
+-	if err != nil {
+-		return "", err
+-	}
+-	return ep.TransportType(fallback), nil
+ }
+ 
+ // ParseJumperURL normalizes proxy endpoints for both data and API traffic.
+--- a/utils/proxyloop.go
++++ /dev/null
+@@ -1,121 +0,0 @@
+-package utils
+-
+-import (
+-	"context"
+-	"fmt"
+-	"net"
+-	"net/netip"
+-	"slices"
+-	"strconv"
+-	"strings"
+-	"time"
+-	"unicode"
+-)
+-
+-// ProxyLoopGuard checks TCP destinations against the accepting socket and the
+-// machine's addresses, including public IPs that a NAT maps to the listener.
+-type ProxyLoopGuard struct {
+-	public     []netip.Addr
+-	interfaces *BindSelector
+-	resolver   *DNSResolver
+-	timeout    time.Duration
+-}
+-
+-func NewProxyLoopGuard(public []string, interfaces *BindSelector, resolver *DNSResolver, timeout time.Duration) *ProxyLoopGuard {
+-	if interfaces == nil {
+-		interfaces = NewBindSelector(false, nil, 0)
+-	}
+-	if timeout <= 0 || timeout > 5*time.Second {
+-		timeout = 5 * time.Second
+-	}
+-	g := &ProxyLoopGuard{interfaces: interfaces, resolver: resolver, timeout: timeout}
+-	for _, raw := range public {
+-		for _, field := range strings.FieldsFunc(raw, func(r rune) bool {
+-			return r == ',' || r == ';' || unicode.IsSpace(r)
+-		}) {
+-			if inner, bracket := strings.CutPrefix(field, "["); bracket && strings.HasSuffix(inner, "]") {
+-				field = strings.TrimSuffix(inner, "]")
+-			}
+-			if ip, err := netip.ParseAddr(field); err == nil {
+-				g.public = append(g.public, ip.Unmap())
+-			}
+-		}
+-	}
+-	return g
+-}
+-
+-func (g *ProxyLoopGuard) Matches(ctx context.Context, listener, target string) bool {
+-	if g == nil {
+-		return false
+-	}
+-	local, err := netip.ParseAddrPort(listener)
+-	if err != nil || local.Port() == 0 {
+-		return false
+-	}
+-	host, port, err := net.SplitHostPort(target)
+-	if err != nil || host == "" {
+-		return false
+-	}
+-	number, err := strconv.ParseUint(port, 10, 16)
+-	if err != nil || uint16(number) != local.Port() {
+-		return false
+-	}
+-
+-	var destinations []netip.Addr
+-	if ip, err := netip.ParseAddr(host); err == nil {
+-		destinations = []netip.Addr{ip}
+-	} else {
+-		// Only resolve names on the listener port. A parent may be the only
+-		// resolver for a name, so an unsuccessful lookup is not a loop.
+-		if g.resolver == nil {
+-			ctx, cancel := context.WithTimeout(ctx, g.timeout)
+-			defer cancel()
+-			destinations, _ = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+-		} else {
+-			answers, _ := g.resolver.resolve(ctx, host, g.timeout)
+-			for _, answer := range answers {
+-				if ip, ok := netip.AddrFromSlice(answer); ok {
+-					destinations = append(destinations, ip)
+-				}
+-			}
+-		}
+-	}
+-	if len(destinations) == 0 {
+-		return false
+-	}
+-	for _, dst := range destinations {
+-		dst = dst.Unmap()
+-		if dst.IsUnspecified() || dst == local.Addr().Unmap() || slices.Contains(g.public, dst) {
+-			return true
+-		}
+-	}
+-	// Reuse the service's bind-refresh snapshot, including IPv6 scope names.
+-	addresses, _ := g.interfaces.interfaceAddresses()
+-	for _, addr := range addresses {
+-		ip, ok := netip.AddrFromSlice(addr.ip)
+-		if !ok {
+-			continue
+-		}
+-		for _, dst := range destinations {
+-			dst = dst.Unmap()
+-			if dst.WithZone("") == ip.Unmap() && (dst.Zone() == "" || dst.Zone() == addr.interfaceName) {
+-				return true
+-			}
+-		}
+-	}
+-	return false
+-}
+-
+-// Check the connected peer as well as the request name. A system fallback
+-// or a DNS change can select a different address after the initial check.
+-func (g *ProxyLoopGuard) DialDirectTCP(ctx context.Context, resolver *DNSResolver, listener, target, localIP string, timeout time.Duration) (net.Conn, error) {
+-	c, err := resolver.DialDirectTCP(ctx, target, localIP, timeout)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if g.Matches(ctx, listener, c.RemoteAddr().String()) {
+-		_ = c.Close()
+-		return nil, fmt.Errorf("refusing proxy loop to %s", target)
+-	}
+-	return c, nil
+-}
+--- a/utils/upstream.go
++++ b/utils/upstream.go
+@@ -31,20 +31,6 @@
+ 	RawQuery   url.Values
+ }
+ 
+-// TransportType selects the carrier used to connect to this parent.
+-func (ep UpstreamEndpoint) TransportType(fallback string) string {
+-	switch {
+-	case ep.Proto == "h2" || ep.Proto == "h2c":
+-		return ep.Proto
+-	case ep.Transport != "":
+-		return ep.Transport
+-	case ep.TLS:
+-		return "tls"
+-	default:
+-		return fallback
+-	}
+-}
+-
+ // DialAddress retains the route path only for transports that use an HTTP upgrade.
+ func (ep UpstreamEndpoint) DialAddress(transport string) string {
+ 	if (transport == "ws" || transport == "wss") && ep.WSAddr != "" {
+@@ -53,31 +39,21 @@
+ 	return ep.Addr
+ }
+ 
+-// StreamCipherConfig holds the local cipher settings for WS or TCPS.
+-type StreamCipherConfig struct {
++// WSCipherConfig is local key material. These fields never belong in a request URI.
++type WSCipherConfig struct {
+ 	Method   string
+ 	Password string
+-}
+-
+-type WSCipherConfig = StreamCipherConfig
+-
+-func (cfg StreamCipherConfig) WithQuery(q url.Values) StreamCipherConfig {
+-	return cfg.withTransportQuery(q, "ws")
+ }
+ 
+-func (cfg StreamCipherConfig) WithTCPSQuery(q url.Values) StreamCipherConfig {
+-	return cfg.withTransportQuery(q, "tcps")
+-}
+-
+-func (cfg StreamCipherConfig) withTransportQuery(q url.Values, transport string) StreamCipherConfig {
++func (cfg WSCipherConfig) WithQuery(q url.Values) WSCipherConfig {
+ 	if method := q.Get("m"); method != "" {
+ 		cfg.Method = method
+-	} else if method := q.Get("parent-" + transport + "-method"); method != "" {
++	} else if method := q.Get("parent-ws-method"); method != "" {
+ 		cfg.Method = method
+ 	}
+ 	if password := q.Get("k"); password != "" {
+ 		cfg.Password = password
+-	} else if password := q.Get("parent-" + transport + "-password"); password != "" {
++	} else if password := q.Get("parent-ws-password"); password != "" {
+ 		cfg.Password = password
+ 	}
+ 	return cfg
+@@ -244,12 +220,6 @@
+ 	case "socks5wss":
+ 		ep.Proto = "socks"
+ 		ep.Transport = "wss"
+-	case "httptcps":
+-		ep.Proto = "http"
+-		ep.Transport = "tcps"
+-	case "socks5tcps":
+-		ep.Proto = "socks"
+-		ep.Transport = "tcps"
+ 	case "ss", "vmess", "h2c":
+ 	case "h2", "trojan":
+ 		ep.TLS = true
+@@ -302,7 +272,7 @@
+ 			return "", errors.New("invalid upstream query encoding")
+ 		}
+ 		switch strings.ToLower(key) {
+-		case "m", "k", "parent-ws-method", "parent-ws-password", "parent-tcps-method", "parent-tcps-password", "parent-type", "parent-tls-single", "timeout", "ca", "cert", "key", "luminati", "weight", "w":
++		case "m", "k", "parent-ws-method", "parent-ws-password", "parent-type", "parent-tls-single", "timeout", "ca", "cert", "key", "luminati", "weight", "w":
+ 			// Consumed locally by transport setup or upstream selection.
+ 		default:
+ 			forwarded = append(forwarded, field)

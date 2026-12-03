@@ -1,0 +1,193 @@
+name: Frozen v15.2 replay and repaired entry points
+on:
+  push:
+    branches: [verify/v152-dec03]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  frozen-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - run: bash .github/replay/restore.sh frozen dec01 tcp-before
+      - name: Compare the fourteen named cases
+        run: |
+          set -euo pipefail
+          bash .github/replay/hosted-go-replay.sh "$RUNNER_TEMP/frozen" "$RUNNER_TEMP/dec01" "$RUNNER_TEMP/tcp-before" |
+            tee "$RUNNER_TEMP/go-verdicts.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: frozen-go-verdicts
+          path: ${{ runner.temp }}/go-verdicts.txt
+          if-no-files-found: error
+  repaired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Check original and repaired service behavior
+        run: |
+          set -euo pipefail
+          bash .github/replay/restore.sh frozen
+          mkdir "$RUNNER_TEMP/repaired"
+          git archive 2f634d4eff2c73e18a55bfe9c07019e5cdf688fc | tar -xf - -C "$RUNNER_TEMP/repaired"
+          selector='^(TestListMatchRuleTypes|TestSocks5ConnectAuthRejectsMalformedUpstream|TestSPSUpstreamSOCKSRejectsMalformedHandshake)$'
+          for phase in frozen repaired; do
+            result=0
+            (cd "$RUNNER_TEMP/$phase" && go test -count=1 -race -json -mod=readonly -tags=with_gvisor \
+              -run "$selector" ./geosite ./services/socks5 ./services/sps) \
+              > "$RUNNER_TEMP/$phase.jsonl" 2>"$RUNNER_TEMP/$phase.stderr" || result=$?
+            jq -s -e --arg phase "$phase" --argjson rc "$result" '
+              def matches($name;$term):
+                any(.[]; .Test == $name and .Action == $term);
+              def diagnostic($name;$message):
+                any(.[]; .Test == $name and .Action == "output" and (.Output|contains($message)));
+              ["TestSocks5ConnectAuthRejectsMalformedUpstream/empty_bound_domain",
+               "TestSPSUpstreamSOCKSRejectsMalformedHandshake/empty_bound_domain"] as $socks |
+              "TestListMatchRuleTypes" as $geo |
+              (any(.[]; .Action == "skip" or .Action == "build-fail" or
+                ((.Output // "") | test("WARNING: DATA RACE|panic:|fatal error:"))) | not) and
+              if $phase == "frozen" then
+                $rc == 1 and matches($geo;"fail") and diagnostic($geo;"invalid regexp") and
+                (. as $events | all($socks[]; . as $n | $events |
+                  matches($n;"fail") and diagnostic($n;"malformed handshake waited for a timeout")))
+              else
+                $rc == 0 and matches($geo;"pass") and
+                (. as $events | all($socks[]; . as $n | $events | matches($n;"pass")))
+              end' "$RUNNER_TEMP/$phase.jsonl" > /dev/null
+            printf '%s %s\n' "$phase" 'geosite socks5 sps matched expected outcomes' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+  command-line:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [dec01, frozen]
+        family: [transport, callbacks]
+    env:
+      PHASE: ${{ matrix.phase }}
+      FAMILY: ${{ matrix.family }}
+      RUNTIME: docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Prepare verified binaries and fixtures
+        run: |
+          set -euo pipefail
+          bash .github/replay/restore.sh "$PHASE"
+          bin="$RUNNER_TEMP/suite"
+          mkdir -m 0755 "$bin"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 120 --max-redirs 5 -o "$RUNNER_TEMP/original.tgz" \
+            https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+          (cd "$RUNNER_TEMP" && printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c)
+          tar -xzOf "$RUNNER_TEMP/original.tgz" -- proxy > "$bin/upstream"
+          (cd "$bin" && printf '%s  upstream\n' 56fbaeb7b87c5c1edfd34def168a58c0235e7fb84aba00feee6120b6ec67707e | sha256sum -c)
+          (cd "$RUNNER_TEMP/$PHASE" && CGO_ENABLED=0 go build -mod=readonly -tags=with_gvisor -trimpath -o "$bin/candidate" .)
+          chmod 0555 "$bin/candidate" "$bin/upstream"
+          install -m 0444 "$RUNNER_TEMP/$PHASE"/acceptance/{package_cli_e2e.py,tunnel_cli_e2e.py} "$bin/"
+          docker pull --quiet --platform linux/amd64 "$RUNTIME"
+      - name: Run the isolated CLI family
+        run: |
+          set -euo pipefail
+          cidfile="$RUNNER_TEMP/container-id"
+          cleanup() {
+            if [[ -s $cidfile ]]; then
+              local id
+              id=$(cat "$cidfile")
+              [[ $id =~ ^[0-9a-f]{64}$ ]] && timeout --kill-after=2s 8s docker rm --force "$id" >/dev/null
+            fi
+          }
+          trap 'cleanup || exit 2' EXIT
+          set +e
+          timeout --kill-after=8s 560s docker run --pull=never --platform linux/amd64 --cidfile "$cidfile" \
+            --init --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp "$RUNTIME" \
+            python3 -I -B /suite/tunnel_cli_e2e.py --upstream /suite/upstream --candidate /suite/candidate \
+            --family "$FAMILY" 2>/dev/null | LC_ALL=C awk '
+              NF == 3 && length($0) <= 180 &&
+                $1 ~ /^stage=[A-Za-z0-9.-]+$/ && $2 ~ /^result=(INFO|START|PASS|FAIL|LIMIT|BASELINE_FAIL|BLOCKED)$/ &&
+                $3 ~ /^criterion=[a-z0-9.-]+$/ { print; next }
+              { invalid=1 } END { if (invalid) exit 1 }' > "$RUNNER_TEMP/cli-verdicts.txt"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          [[ ${codes[1]} == 0 ]]
+          case "${codes[0]}" in
+            0) expected=PASS ;;
+            1) expected=FAIL ;;
+            *) exit "${codes[0]}" ;;
+          esac
+          [[ $(grep -Fxc "stage=run result=$expected criterion=selected-matrix" "$RUNNER_TEMP/cli-verdicts.txt") == 1 ]]
+          printf 'Official interop %s\n' "$expected" >> "$GITHUB_STEP_SUMMARY"
+          [[ $expected == PASS ]]
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: cli-${{ matrix.phase }}-${{ matrix.family }}
+          path: ${{ runner.temp }}/cli-verdicts.txt
+          if-no-files-found: error
+  installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 2f634d4eff2c73e18a55bfe9c07019e5cdf688fc
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: v152-config
+          path: ${{ runner.temp }}/package
+          run-id: 47024077301
+          github-token: ${{ github.token }}
+      - name: Build and unpack the Linux distribution
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -tags=with_gvisor -trimpath -ldflags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY" \
+            -o "$RUNNER_TEMP/package/proxy" .
+          for notice in NOTICE LICENSE internal/cmsg/LICENSE internal/lib/LICENSE; do
+            install -Dm644 "third_party/kcp-go/$notice" "$RUNNER_TEMP/package/licenses/kcp-go/$notice"
+          done
+          (cd "$RUNNER_TEMP/package" && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
+          mkdir "$RUNNER_TEMP/installed"
+          tar -xzf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
+          sha256sum "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" | cut -d' ' -f1 >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise the installed proxy
+        run: python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed"
+      - name: Exercise the installed SSH entry
+        if: ${{ !cancelled() && hashFiles('acceptance/ssh_cli_e2e.py') != '' }}
+        run: python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: test-only-linux-amd64
+          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
+          if-no-files-found: warn
