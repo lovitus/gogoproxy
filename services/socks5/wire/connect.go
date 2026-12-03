@@ -2,6 +2,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -108,14 +109,23 @@ func readBound(conn net.Conn) (socks.Addr, error) {
 	if reply[1] != 0 {
 		return nil, fmt.Errorf("SOCKS5 parent returned %d", reply[1])
 	}
-	addr, err := socks.ReadAddr(conn)
-	if err != nil {
+	var prefix [2]byte
+	if _, err := io.ReadFull(conn, prefix[:1]); err != nil {
 		return nil, err
 	}
-	if addr[0] == socks.AtypDomainName && addr[1] == 0 {
-		return nil, fmt.Errorf("empty SOCKS5 bound domain")
+	start := prefix[:1]
+	if prefix[0] == socks.AtypDomainName {
+		if _, err := io.ReadFull(conn, prefix[1:]); err != nil {
+			return nil, err
+		}
+		if prefix[1] == 0 {
+			return nil, fmt.Errorf("empty SOCKS5 bound domain")
+		}
+		start = prefix[:]
 	}
-	return addr, nil
+	// ReadAddr includes the port. Validate the length first so a malformed
+	// domain fails immediately, then give the decoder the original wire bytes.
+	return socks.ReadAddr(io.MultiReader(bytes.NewReader(start), conn))
 }
 
 // WriteReply accepts a bound address from Connect or a local TCP/UDP socket.

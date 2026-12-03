@@ -1,14 +1,17 @@
 package geosite
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp/syntax"
+	"strings"
 	"testing"
 )
 
 func TestListMatchRuleTypes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "geosite.txt")
-	data := "# comment\ndomain:example.com\nfull:exact.test\nkeyword:needle\nregexp:^api[0-9]+\\.test$\nregexp:[invalid\n"
+	data := "# comment\ndomain:example.com\nfull:exact.test\nkeyword:needle\nregexp:^api[0-9]+\\.test$\n"
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -25,6 +28,14 @@ func TestListMatchRuleTypes(t *testing.T) {
 		if got := list.Match(host); got != want {
 			t.Errorf("Match(%q) = %v, want %v", host, got, want)
 		}
+	}
+	if err := os.WriteFile(path, []byte(data+"regexp:[invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err = New(path)
+	var invalid *syntax.Error
+	if list != nil || !errors.As(err, &invalid) || !strings.Contains(err.Error(), path+":6:") {
+		t.Fatalf("invalid rule on line 6: list returned=%t, error=%v", list != nil, err)
 	}
 }
 

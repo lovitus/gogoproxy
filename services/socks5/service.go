@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -595,7 +596,7 @@ func (s *Service) doUserPassAuth(ctx context.Context, conn net.Conn) (string, st
 	return username, password, result, true
 }
 
-func (s *Service) dialConnect(ctx context.Context, conn net.Conn, targetAddr string, policy auth.Result, bound *net.Addr) (net.Conn, error) {
+func (s *Service) dialConnect(ctx context.Context, conn net.Conn, targetAddr string, policy auth.Result, bound *net.Addr, beforeAliasFallback func() error) (net.Conn, error) {
 	if s.loopGuard.Matches(ctx, conn.LocalAddr().String(), targetAddr) {
 		return nil, fmt.Errorf("refusing proxy loop to %s", targetAddr)
 	}
@@ -640,17 +641,40 @@ func (s *Service) dialConnect(ctx context.Context, conn net.Conn, targetAddr str
 	if decision == filter.DecisionProxy {
 		return s.dialViaParent(ctx, targetAddr, conn.RemoteAddr().String(), conn.LocalAddr().String(), policy, bound)
 	}
-	return s.loopGuard.DialDirectTCP(ctx, s.resolver, conn.LocalAddr().String(), targetAddr, outgoing, s.cfg.Timeout)
+	return s.loopGuard.DialDirectTCPWithAliasCallback(ctx, s.resolver, conn.LocalAddr().String(), targetAddr, outgoing, s.cfg.Timeout, beforeAliasFallback)
 }
 
 func (s *Service) handleConnect(ctx context.Context, conn net.Conn, targetAddr, user string, policy auth.Result) {
 	var bound net.Addr
+	acknowledged := false
+	var beforeAliasFallback func() error
+	if _, plainTCP := conn.(*net.TCPConn); plainTCP {
+		beforeAliasFallback = func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := conn.SetWriteDeadline(time.Now().Add(s.handshakeTimeout())); err != nil {
+				return err
+			}
+			// A partial reply must not be followed by another SOCKS status.
+			acknowledged = true
+			return sendReply(conn, repSuccess, nil)
+		}
+	}
 	target, err := utils.DialForProxyReply(conn, s.cfg.Timeout, func() (net.Conn, error) {
-		return s.dialConnect(ctx, conn, targetAddr, policy, &bound)
+		return s.dialConnect(ctx, conn, targetAddr, policy, &bound, beforeAliasFallback)
 	})
 	if err != nil {
-		sendReply(conn, repHostUnreach, nil)
 		utils.Warn("socks5 connect %s: %v", targetAddr, err)
+		if acknowledged {
+			return
+		}
+		reply := byte(repHostUnreach)
+		// v15.2 acknowledges this direct alias miss on plain TCP, then closes.
+		if _, plainTCP := conn.(*net.TCPConn); plainTCP && ctx.Err() == nil && errors.Is(err, utils.ErrUnresolvedDNSAlias) {
+			reply = repSuccess
+		}
+		_ = sendReply(conn, reply, nil)
 		return
 	}
 	defer target.Close()
@@ -662,8 +686,10 @@ func (s *Service) handleConnect(ctx context.Context, conn net.Conn, targetAddr, 
 	if bound == nil {
 		bound = target.LocalAddr()
 	}
-	if err := sendReply(conn, repSuccess, bound); err != nil {
-		return
+	if !acknowledged {
+		if err := sendReply(conn, repSuccess, bound); err != nil {
+			return
+		}
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return

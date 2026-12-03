@@ -110,3 +110,21 @@ func TestRoundRobinAfterParentRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyHAFailoverBeforeStandbyConfirmed(t *testing.T) {
+	primary, standby := &Upstream{Addr: "primary"}, &Upstream{Addr: "standby"}
+	b := &Balancer{upstreams: []*Upstream{primary, standby}, method: RoundRobin, onlyHA: true}
+	primary.Observe(time.Millisecond, true)
+	if got := b.Select("", ""); got != primary {
+		t.Fatalf("initial selection = %v, want healthy primary", got)
+	}
+	primary.Observe(0, false)
+	if got := b.Select("", ""); got != standby {
+		t.Fatalf("after primary failure selected %v, want unconfirmed standby", got)
+	}
+	standby.Observe(time.Millisecond, true)
+	primary.Observe(time.Millisecond, true)
+	if got := b.Select("", ""); got != standby {
+		t.Fatalf("after primary recovery selected %v, want the working standby", got)
+	}
+}

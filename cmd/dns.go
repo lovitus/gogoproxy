@@ -21,7 +21,7 @@ func init() {
 	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tls|kcp")
 	f.StringSliceP("dns-address", "q", []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}, "DNS server(s), fastest response wins")
 	f.Var(f.Lookup("dns-address").Value, "query", "alias for --dns-address")
-	f.VarP(&durationValue{5 * time.Minute, time.Second}, "dns-ttl", "e", "cache lifetime in seconds (0 uses the answer TTL)")
+	f.VarP(&durationValue{5 * time.Minute, time.Second}, "dns-ttl", "e", "positive answer idle lifetime in seconds (0 uses the answer TTL)")
 	f.StringP("cache-file", "f", filepath.Join(filepath.Dir(os.Args[0]), "cache.dat"), "DNS cache file (empty disables persistence)")
 	f.StringP("hosts", "", "", "hosts override file")
 	forward := f.String("forward", "", "domain forward rules file")

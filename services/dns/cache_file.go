@@ -76,19 +76,33 @@ func (s *Service) loadCache() error {
 		key := queryKey{question: msg.Question[0]}
 		key.question.Name = strings.ToLower(key.question.Name)
 		_, _ = hex.Decode(key.digest[:], []byte(digest)) // validated in readCacheFile
-		s.cache.Add(key, &cachedReply{packet: packet, expires: time.Unix(0, item.Expiration)})
+		entry := newCachedReply(msg, packet, s.cfg.CacheTTL)
+		entry.expires = time.Unix(0, item.Expiration)
+		entry.saved = entry.expires
+		s.cache.Add(key, entry)
 	}
 	return nil
 }
 
+type cacheCheckpoint struct {
+	entry   *cachedReply
+	expires time.Time
+	saved   time.Time
+}
+
 func (s *Service) saveCache() {
-	pending := make(map[string]*cachedReply)
+	pending := make(map[string]cacheCheckpoint)
 	now := time.Now()
 	for _, key := range s.cache.Keys() {
 		entry, ok := s.cache.Peek(key)
-		if ok && entry.pending.Load() && now.Before(entry.expires) {
-			pending[hex.EncodeToString(key.digest[:])] = entry
+		if !ok {
+			continue
 		}
+		entry.mu.Lock()
+		if now.Before(entry.expires) && !entry.saved.Equal(entry.expires) {
+			pending[hex.EncodeToString(key.digest[:])] = cacheCheckpoint{entry, entry.expires, entry.saved}
+		}
+		entry.mu.Unlock()
 	}
 	if len(pending) == 0 {
 		return
@@ -97,12 +111,14 @@ func (s *Service) saveCache() {
 		utils.Warn("DNS cache save: %v", err)
 		return
 	}
-	for _, entry := range pending {
-		entry.pending.Store(false)
+	for _, checkpoint := range pending {
+		checkpoint.entry.mu.Lock()
+		checkpoint.entry.saved = checkpoint.expires
+		checkpoint.entry.mu.Unlock()
 	}
 }
 
-func mergeCacheFile(path string, pending map[string]*cachedReply) error {
+func mergeCacheFile(path string, pending map[string]cacheCheckpoint) error {
 	// Different listeners can use the same cache.dat. Merge only fresh
 	// changes while holding the cross-process lock, then replace atomically.
 	lock := flock.New(path+".lock", flock.SetPermissions(0o600))
@@ -120,8 +136,22 @@ func mergeCacheFile(path string, pending map[string]*cachedReply) error {
 	if err != nil {
 		return err
 	}
-	for key, entry := range pending {
-		items[key] = diskItem{Object: entry.packet, Expiration: entry.expires.UnixNano()}
+	now := time.Now()
+	for key, checkpoint := range pending {
+		if !now.Before(checkpoint.expires) {
+			continue
+		}
+		packet := checkpoint.entry.packet
+		expiration := checkpoint.expires.UnixNano()
+		if other, ok := items[key]; ok && !checkpoint.saved.IsZero() {
+			// A hit can extend this answer, but cannot replace a different
+			// answer another process fetched or undo its concurrent renewal.
+			if !bytes.Equal(other.Object.([]byte)[2:], packet[2:]) ||
+				(other.Expiration != checkpoint.saved.UnixNano() && other.Expiration > expiration) {
+				continue
+			}
+		}
+		items[key] = diskItem{Object: packet, Expiration: expiration}
 	}
 	if excess := len(items) - maxCacheEntries; excess > 0 {
 		keys := make([]string, 0, len(items))
