@@ -1,0 +1,153 @@
+name: Verify repaired HA selection and packaged proxy
+on:
+  push:
+    branches: [verify/v152-dec03-ha]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  selection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 0e34883d17b40d0c0277a590f317c76b38314457
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Replay the same HA state transitions in both versions
+        run: |
+          set -euo pipefail
+          for phase in old new; do
+            root="$RUNNER_TEMP/$phase"
+            mkdir "$root"
+            sha=efbe8a029f9b510a2163de46357dc334626ed8cc
+            [[ $phase != new ]] || sha=$(git rev-parse HEAD)
+            git archive "$sha" | tar -xf - -C "$root"
+            install -m 0644 lb/health_test.go "$root/lb/health_test.go"
+            rc=0
+            (cd "$root" && go test -race -count=1 -json -mod=readonly -tags=with_gvisor \
+              -run '^TestOnlyHAFailoverBeforeStandbyConfirmed$' ./lb) > "$RUNNER_TEMP/events" || rc=$?
+            jq -ers --arg phase "$phase" --argjson rc "$rc" '
+              "TestOnlyHAFailoverBeforeStandbyConfirmed" as $name |
+              [ .[] | select(.Test == $name) ] as $e |
+              (any(.[]; .Action == "build-fail" or .Action=="skip" or
+                ((.Output // "") | test("WARNING: DATA RACE|panic:|fatal error:"))) | not) and
+              if $phase=="old" then
+                $rc==1 and any($e[]; .Action=="fail") and any($e[]; (.Output // "") |
+                  test("after primary failure selected|after primary recovery selected"))
+              else $rc==0 and any($e[]; .Action=="pass") end' "$RUNNER_TEMP/events" > /dev/null
+            echo "$phase selection matched expected outcome" >> "$GITHUB_STEP_SUMMARY"
+          done
+  final-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 0e34883d17b40d0c0277a590f317c76b38314457
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Run the full race suite and retain test verdicts
+        run: |
+          set -euo pipefail
+          rc=0
+          go test -race -mod=readonly -count=1 -json -tags=with_gvisor ./... > "$RUNNER_TEMP/events" || rc=$?
+          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
+            select(.Test == null or .Action != "pass") |
+            [.Package, (.Test // "(package)"), .Action] | @tsv' "$RUNNER_TEMP/events" > "$RUNNER_TEMP/final-tests.tsv"
+          if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/events"; then
+            echo 'race detector reported a data race' >> "$RUNNER_TEMP/final-tests.tsv"
+          fi
+          exit "$rc"
+      - name: Vet the complete candidate
+        if: ${{ !cancelled() }}
+        run: go vet -mod=readonly -tags=with_gvisor ./...
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: final-tests
+          path: ${{ runner.temp }}/final-tests.tsv
+          if-no-files-found: error
+  installed-cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 0e34883d17b40d0c0277a590f317c76b38314457
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: v152-config
+          path: ${{ runner.temp }}/package
+          run-id: 47024077301
+          github-token: ${{ github.token }}
+      - name: Build and unpack the Linux package
+        id: install
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -mod=readonly -tags=with_gvisor -trimpath \
+            -ldflags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY" -o "$RUNNER_TEMP/package/proxy" .
+          for notice in NOTICE LICENSE internal/cmsg/LICENSE internal/lib/LICENSE; do
+            install -Dm644 "third_party/kcp-go/$notice" "$RUNNER_TEMP/package/licenses/kcp-go/$notice"
+          done
+          (cd "$RUNNER_TEMP/package" && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
+          mkdir "$RUNNER_TEMP/installed"
+          tar -xf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
+      - name: Exercise the three installed HA entry points
+        run: |
+          set -euo pipefail
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          docker pull --quiet --platform linux/amd64 "$image"
+          timeout --kill-after=5s 120s docker run --rm -i --pull=never --platform linux/amd64 --init \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$RUNNER_TEMP/installed,dst=/installed,readonly" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/acceptance,dst=/suite,readonly" \
+            --workdir /tmp "$image" python3 -I -B - <<'PY' | tee "$RUNNER_TEMP/ha-cli.txt"
+          import asyncio
+          from pathlib import Path
+          import runpy
+          import tempfile
+          suite = runpy.run_path("/suite/tunnel_cli_e2e.py")
+          async def main():
+              results = []
+              for service in ("http", "socks", "sps"):
+                  with tempfile.TemporaryDirectory() as work:
+                      case = suite["sticky_parent_case"](Path("/installed/proxy"), work, service)
+                      result = await suite["check_stage"]("forward.sticky-parent." + service + ".L", case,
+                          "target-refusal-kept-parent-and-parent-loss-failed-over")
+                      results.append(result)
+              return int(any(results))
+          raise SystemExit(asyncio.run(main()))
+          PY
+      - name: Exercise the installed Linux CLI
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed"
+      - name: Exercise the installed SSH entry
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: final-ha-cli
+          path: ${{ runner.temp }}/ha-cli.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ success() }}
+        with:
+          name: tested-proxy-linux-amd64
+          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
+          if-no-files-found: error
