@@ -303,8 +303,10 @@ func (s *Service) forwardQuery(ctx context.Context, query []byte) ([]byte, error
 	}
 	key, cacheable := dnsQueryKey(&request, len(query))
 	if cacheable {
-		if entry, ok := s.cache.Get(key); ok && time.Now().Before(entry.expires) {
-			return entry.forID(header.ID), nil
+		if entry, ok := s.cache.Get(key); ok {
+			if packet := entry.forID(header.ID); packet != nil {
+				return packet, nil
+			}
 		}
 	}
 	resolvers := s.forwardServers(name)
@@ -328,9 +330,8 @@ func (s *Service) forwardQuery(ctx context.Context, query []byte) ([]byte, error
 		return newDNSReply(header, &question, mdns.RcodeServerFailure).Pack()
 	}
 	if err == nil && cacheable {
-		if entry, ok := newCachedReply(response, s.cfg.CacheTTL); ok {
-			entry.pending.Store(s.cfg.CacheFile != "")
-			s.cache.Add(key, entry)
+		if msg, ok := cacheableResponse(response); ok {
+			s.cache.Add(key, newCachedReply(msg, response, s.cfg.CacheTTL))
 		}
 	}
 	return response, err

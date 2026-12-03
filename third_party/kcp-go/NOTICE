@@ -8,4 +8,7 @@ The local change in sess.go restores the 1500-byte UDP payload ceiling used
 by the GoProxy v15.2 peer. The upstream receive buffers and the transmit MTU
 both use this constant. The default proxy MTU remains 1350.
 
+UDPSession.WaitForDelivery lets the direct tunnel wait for KCP acknowledgments
+after its last write, before closing a socket that would discard unsent data.
+
 Licenses are included in LICENSE, internal/cmsg/LICENSE and internal/lib/LICENSE.

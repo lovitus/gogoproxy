@@ -327,6 +327,9 @@ func (p *Puncher) Punch(peerAddr string, timeout time.Duration) (*Conn, error) {
 }
 
 func (p *Puncher) PunchKCP(peerAddr, key string, conv uint32, timeout time.Duration) (net.Conn, error) {
+	if timeout == 0 {
+		timeout = 10 * time.Second
+	}
 	conn, err := p.Punch(peerAddr, timeout)
 	if err != nil {
 		return nil, err
@@ -334,25 +337,32 @@ func (p *Puncher) PunchKCP(peerAddr, key string, conv uint32, timeout time.Durat
 	if conv == 0 {
 		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), key)
 	}
-	session, err := NewKCPConn(conn, key, conv)
+	session, err := newKCPSession(conn, key, conv)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &punchedSession{Conn: session, socket: conn}, nil
+	return &punchedSession{UDPSession: session, socket: conn, timeout: timeout}, nil
 }
 
 // A successful PunchKCP transfers both the session and its borrowed socket.
 type punchedSession struct {
-	net.Conn
-	socket *Conn
-	once   sync.Once
-	err    error
+	*kcp.UDPSession
+	socket  *Conn
+	timeout time.Duration
+	once    sync.Once
+	err     error
+}
+
+func (s *punchedSession) WaitForDelivery(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	return s.UDPSession.WaitForDelivery(ctx)
 }
 
 func (s *punchedSession) Close() error {
 	s.once.Do(func() {
-		s.err = errors.Join(s.Conn.Close(), s.socket.Close())
+		s.err = errors.Join(s.UDPSession.Close(), s.socket.Close())
 	})
 	return s.err
 }
@@ -399,6 +409,14 @@ func (c *Conn) RemoteAddr() net.Addr {
 }
 
 func NewKCPConn(conn *Conn, key string, conv uint32) (net.Conn, error) {
+	session, err := newKCPSession(conn, key, conv)
+	if err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+func newKCPSession(conn *Conn, key string, conv uint32) (*kcp.UDPSession, error) {
 	if conn == nil || conn.UDPConn == nil || conn.remote == nil {
 		return nil, fmt.Errorf("nil p2p connection")
 	}
