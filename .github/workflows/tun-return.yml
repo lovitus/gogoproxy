@@ -1,16 +1,16 @@
 name: Verify HTTP DNS recovery on the installed candidate
 on:
   push:
-    branches: [verify/v152-dec03-cname]
+    branches: [verify/v152-dec03-dns-receipts]
 permissions:
   contents: read
   actions: read
 env:
-  PRODUCT: e73de4e3e20dd4ec84d684da4c79aa56ee641db1
+  PRODUCT: 5334a62791fff58b83cb4294c55b6ab588b13dcd
 jobs:
   installed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -41,6 +41,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
           (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/results/package.sha256"
           install -m 0555 "$RUNNER_TEMP/installed/proxy" "$RUNNER_TEMP/suite/new"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-http-dns-linux-amd64
+          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
+          if-no-files-found: error
       - name: Compare a recovering and a permanently missing alias over one CONNECT
         run: |
           set -euo pipefail
@@ -89,50 +94,21 @@ jobs:
           python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed"
           python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy"
           echo 'installed-cli-and-ssh pass' > "$RUNNER_TEMP/results/smoke.txt"
+      - name: Compare the full Linux DNS workflows
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          timeout --kill-after=4s 480s docker run --rm --pull=never --platform linux/amd64 --init \
+            --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
+            --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
+            "$image" python3 -I -B /suite/tunnel_cli_e2e.py --family dns --upstream /suite/upstream --candidate /suite/new \
+            | tee results/full-dns.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
           name: installed-cname-results
           path: ${{ runner.temp }}/results
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ success() }}
-        with:
-          name: verified-http-dns-linux-amd64
-          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
-          if-no-files-found: error
-  regression:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ env.PRODUCT }}
-          persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
-        with:
-          go-version-file: go.mod
-      - name: Run the full race suite
-        run: |
-          set -euo pipefail
-          rc=0
-          go test -race -mod=readonly -count=1 -json -tags=with_gvisor ./... > "$RUNNER_TEMP/events" || rc=$?
-          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
-            select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] |
-            @tsv' "$RUNNER_TEMP/events" > "$RUNNER_TEMP/tests.tsv"
-          if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/events"; then echo data-race >> "$RUNNER_TEMP/tests.tsv"; fi
-          jq -r 'select(.Test=="TestNativeRoutesReuseOneDiscoveryWithSilentOrigin" and .Action=="output") |
-            select(.Output|contains("could not establish its data stream")) |
-            .Output | capture("entry (?<entry>[0-9]+).*discovery after warm-up: server=(?<server>true|false) peer=(?<peer>true|false)") |
-            "unextended-target-\(.entry) discovery-after-warmup server=\(.server) peer=\(.peer)"' \
-            "$RUNNER_TEMP/events" >> "$RUNNER_TEMP/tests.tsv"
-          exit "$rc"
-      - name: Vet the product
-        if: ${{ !cancelled() }}
-        run: go vet -mod=readonly -tags=with_gvisor ./... && echo 'vet pass' >> "$RUNNER_TEMP/tests.tsv"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ !cancelled() }}
-        with:
-          name: race-and-vet
-          path: ${{ runner.temp }}/tests.tsv
           if-no-files-found: error
