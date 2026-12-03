@@ -381,10 +381,18 @@ def exercise(candidate, ports, stack, via_socks):
             line(proc)
         path = json.loads(run(["ip", "-j", "route", "get", TARGET]))
         check(path[0]["dev"] == TUN, "kernel-route-misses-tun")
-        rx = Path("/sys/class/net") / TUN / "statistics/rx_packets"
-        before = int(rx.read_text())
+        # Netlink follows this process's network namespace even when /sys
+        # was mounted by its parent before unshare().
+        def rx_packets():
+            link, = json.loads(run(["ip", "-j", "-s", "link", "show", "dev", TUN]))
+            stats = link.get("stats64") or link.get("stats")
+            check(stats is not None and isinstance(stats.get("rx", {}).get("packets"), int),
+                  "tun-receive-counter-unavailable")
+            return stats["rx"]["packets"]
+
+        before = rx_packets()
         tcp_udp_roundtrip(ports, via_socks)
-        check(int(rx.read_text()) > before, "tun-return-path")
+        check(rx_packets() > before, "tun-return-path")
         add_sentinel(9001, "203.0.113.99")
         proc.send_signal(signal.SIGTERM)
         check(proc.wait(timeout=5) == 0, "tun-graceful-exit")

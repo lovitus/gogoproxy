@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"goproxy/services/socks5/wire"
 	"goproxy/socksudp"
 	"goproxy/utils"
 
@@ -21,7 +22,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"golang.org/x/net/proxy"
+	"github.com/shadowsocks/go-shadowsocks2/socks"
 )
 
 type Config struct {
@@ -151,14 +152,7 @@ func (s *Service) Start(parent context.Context) (err error) {
 		dnsDialer := *dialer
 		dialer.Resolver = &net.Resolver{PreferGo: true, Dial: dnsDialer.DialContext}
 	}
-	h := &tunHandler{cfg: s.cfg, dialer: dialer, tcp: dialer}
-	if s.cfg.Socks5Proxy != "" {
-		d, err := proxy.SOCKS5("tcp", s.cfg.Socks5Proxy, nil, dialer)
-		if err != nil {
-			return err
-		}
-		h.tcp = d.(proxy.ContextDialer)
-	}
+	h := &tunHandler{cfg: s.cfg, dialer: dialer}
 	s.stack, err = singtun.NewStack(s.cfg.Stack, singtun.StackOptions{
 		Context: ctx, Tun: s.device.native, TunOptions: opts, UDPTimeout: s.cfg.UDPTimeout,
 		UDPFiltering: singtun.NATFilteringAddressAndPortDependent,
@@ -209,7 +203,6 @@ func (s *Service) Stop() {
 type tunHandler struct {
 	cfg    Config
 	dialer *net.Dialer
-	tcp    proxy.ContextDialer
 }
 
 func (h *tunHandler) JudgeFlow(_ uint8, _, dst netip.AddrPort, _ []byte) singtun.FlowVerdict {
@@ -223,9 +216,34 @@ func (h *tunHandler) JudgeFlow(_ uint8, _, dst netip.AddrPort, _ []byte) singtun
 // NewDNSPacket only for an explicit ActionHijackDNS verdict.
 func (*tunHandler) NewDNSPacket([]byte, M.Socksaddr, M.Socksaddr, N.PacketWriter) {}
 
+func (h *tunHandler) dialTCP(ctx context.Context, dest M.Socksaddr) (net.Conn, error) {
+	if h.cfg.Socks5Proxy == "" {
+		return h.dialer.DialContext(ctx, "tcp", dest.String())
+	}
+	addr := socks.ParseAddr(dest.String())
+	if addr == nil {
+		return nil, fmt.Errorf("invalid TUN SOCKS5 destination %q", dest)
+	}
+	conn, err := h.dialer.DialContext(ctx, "tcp", h.cfg.Socks5Proxy)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	_, err = wire.Connect(conn, addr[:len(addr)-2], dest.Port, "", "")
+	if !stop() || ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("TUN SOCKS5 CONNECT to %s: %w", dest, err)
+	}
+	// CopyConn uses TCP CloseWrite to deliver the request FIN while it drains the reply.
+	return conn, nil
+}
+
 func (h *tunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, dest M.Socksaddr, onClose N.CloseHandlerFunc) {
 	dialCtx, cancel := context.WithTimeout(ctx, h.dialer.Timeout)
-	out, err := h.tcp.DialContext(dialCtx, "tcp", dest.String())
+	out, err := h.dialTCP(dialCtx, dest)
 	cancel()
 	if err != nil {
 		_ = N.CloseOnHandshakeFailure(conn, onClose, err)

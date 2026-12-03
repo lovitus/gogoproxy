@@ -161,11 +161,9 @@ def verify_path(roles, proto, entry_port, bridge_port, target_port, peer, mappin
     }
     for role in ("server", "client"):
         port, peers = bridge_port, bridge_peers
-        if mapping_tap is not None and (role == "server" or mapping_tap.shared_control):
+        if mapping_tap is not None and role == "server":
             port = mapping_tap.port
             peers = {src for src, dst in mapping_tap.links if dst in bridge_peers}
-            if mapping_tap.shared_control and any(f.remote_port == bridge_port and f.state == "01" for f in tcp[role]):
-                raise CheckFailed(f"{role}-bypassed-bridge-forwarder")
         if not any(
             flow.on_loopback and flow.state == "01" and flow.remote_port == port
             and flow.local_port in peers for flow in tcp[role]
@@ -553,8 +551,9 @@ class DiscoveryFixture(asyncio.DatagramProtocol):
                 raise CheckFailed("reuse-discovery-observer-unconfirmed")
 
 
-async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *, single_session):
-    await tcp_exchange(targets[0], entries[0], bridge, roles, direct=True, mapping_tap=tap)
+async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, stage, *, single_session):
+    await tcp_exchange(targets[0], entries[0], bridge, roles, direct=True)
+    report(stage + ".warm", "PASS", "independent-reply-while-bridge-paused")
     if len(reflector.discovery_peers) < 2:
         raise CheckFailed("reuse-first-peer-addresses")
     if single_session:
@@ -581,7 +580,7 @@ async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *
                     conn, peer = await loop.sock_accept(target)
                     stack.enter_context(conn)
                     conn.setblocking(False)
-                    verify_path(roles, "tcp", entry[1], bridge[1], target.getsockname()[1], peer, tap)
+                    verify_path(roles, "tcp", entry[1], bridge[1], target.getsockname()[1], peer)
                     if await read_exact(conn, len(packet)) != packet:
                         raise CheckFailed("reuse-request-delivered-to-wrong-target")
                     backends.append(conn)
@@ -611,9 +610,8 @@ async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *
 class MappingTap:
     """Forward real bridge control connections and record their kernel endpoints."""
 
-    def __init__(self, bridge, *, shared_control=False):
+    def __init__(self, bridge):
         self.bridge = bridge
-        self.shared_control = shared_control
         self.links = {}
         self.handlers = set()
         self.port = None
@@ -622,7 +620,7 @@ class MappingTap:
     async def accept(self, reader, writer):
         handler = asyncio.current_task()
         self.handlers.add(handler)
-        upstream = link = None
+        upstream = None
         try:
             remote, upstream = await asyncio.open_connection(*self.bridge)
             source = writer.get_extra_info("peername")[1]
@@ -644,15 +642,13 @@ class MappingTap:
 
             try:
                 async with asyncio.TaskGroup() as relay:
-                    relay.create_task(forward(reader, upstream, None if self.shared_control else capture))
+                    relay.create_task(forward(reader, upstream, capture))
                     relay.create_task(forward(remote, writer))
             except* OSError:
                 pass
         except OSError:
             pass
         finally:
-            if self.shared_control and link is not None:
-                self.links.pop(link, None)
             if upstream is not None:
                 upstream.close()
             writer.close()
@@ -663,27 +659,6 @@ class MappingTap:
         for task in handlers:
             task.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
-
-    @contextlib.asynccontextmanager
-    async def close_with_bridge(self, bridge_process, listener):
-        async def follow_exit():
-            await bridge_process.wait()
-            listener.close()
-            await self.close()
-            await listener.wait_closed()
-
-        watch = asyncio.create_task(follow_exit())
-        try:
-            yield
-        finally:
-            try:
-                await finish({"bridge": bridge_process})
-                await asyncio.wait_for(watch, 3)
-            except TimeoutError as exc:
-                raise CheckFailed("reuse-control-close-deadline") from exc
-            finally:
-                watch.cancel()
-                await asyncio.gather(watch, return_exceptions=True)
 
     def verify(self, key, mapping, target, payload, *, fallback=False):
         def fields(data, offset, count):
@@ -755,7 +730,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
     key_mismatch = profile == "tcp-key-fallback"
     kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
     control = contextlib.AsyncExitStack()
-    bridge_watched = False
+    reflector = None
     tcp_proven = False
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -793,8 +768,6 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             key = secrets.token_hex(12)
             server, bridge_cmd, client = names
             bridge_guard.close()
-            if reuse:
-                bridge_udp_guard.close()
             carrier = "tcp" if link == "plain" else link
             local_transport, parent_transport = list(cert_args), list(cert_args)
             if link == "plain" or udp_bridge:
@@ -814,6 +787,12 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if direct or dropped or key_mismatch:
                 local_transport.append("--p2p")
                 local_transport.extend(discovery_args)
+            if reuse:
+                # Leave the default UDP discovery port to the observer. Both
+                # endpoints still register directly with the real TCP bridge.
+                alternate = reserve(socket.SOCK_DGRAM)
+                local_transport.extend(["--p2p-port", str(alternate.getsockname()[1])])
+                alternate.close()
             await spawn(roles, "bridge", binaries[matrix[1]], [bridge_cmd, *local_transport, "-p", parent], work)
             await asyncio.sleep(BRIDGE_HEAD_START)
             if (direct or dropped or key_mismatch) and not reuse:
@@ -827,22 +806,11 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if reuse:
                 if dns_cli_state(roles["bridge"], bridge[1]) != "owned-listener-live":
                     raise CheckFailed("reuse-bridge-listener-unavailable")
-                mapping_tap = MappingTap(bridge, shared_control=True)
-                reflector = DiscoveryFixture("once" if single_session else "map")
+                sink, reflector = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: DiscoveryFixture("once" if single_session else "map"), sock=bridge_udp_guard.dup())
+                control.callback(sink.close)
                 if single_session:
                     reflector.roles = roles
-                with dns_listen_sockets() as (tcp, udp):
-                    # Only A appears in the endpoint commands. Both TCP control streams reach
-                    # the genuine bridge B through A. Default UDP discovery arrives at A itself.
-                    mapping_tap.port = tcp.getsockname()[1]
-                    front = await asyncio.start_server(mapping_tap.accept, sock=tcp.dup())
-                    control.push_async_callback(front.wait_closed)
-                    control.push_async_callback(mapping_tap.close)
-                    control.callback(front.close)
-                    sink, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: reflector, sock=udp.dup())
-                    control.callback(sink.close)
-                    await control.enter_async_context(mapping_tap.close_with_bridge(roles["bridge"], front))
-                    bridge_watched = True
             elif dropped or retry or key_mismatch or loss:
                 mode = {"tcp-drop-fallback": "drop", "tcp-retry-p2p": "retry", "tcp-loss-p2p": "loss"}
                 reflector = DiscoveryFixture(mode.get(profile, "map"))
@@ -864,7 +832,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                     path = Path(work) / f"direct-{role}.key"
                     path.write_bytes(secrets.token_bytes(16) if key_mismatch and role == "server" else shared)
                     extra.extend(["--p2p-key-file", str(path)])
-            endpoint_parent = f"{LOOPBACK}:{mapping_tap.port}" if reuse else (f":{bridge[1]}" if udp_bridge else parent)
+            endpoint_parent = f":{bridge[1]}" if udp_bridge else parent
             server_parent = endpoint_parent
             if profile == "tcp-mapping" or fallback:
                 mapping = str(secrets.randbelow(900000) + 100000)
@@ -897,14 +865,13 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if reuse:
                 stage = f"p2p.{profile}.{matrix}"
                 await reused_tcp_exchange((target, second_target), (entry, second_address), bridge, roles,
-                                          reflector, mapping_tap, single_session=single_session)
+                                          reflector, stage, single_session=single_session)
                 tcp_proven = True
                 report(stage + ".tcp", "PASS", "two-targets-reverse-replies-eof-and-surviving-stream")
                 if udp_route is not None:
                     udp_target, udp_entry = udp_route
                     report(stage + ".udp", "START", "udp-on-warmed-tunnel")
-                    await udp_exchange("udp-p2p", udp_target, udp_entry, bridge, roles, direct=True,
-                                       mapping_tap=mapping_tap)
+                    await udp_exchange("udp-p2p", udp_target, udp_entry, bridge, roles, direct=True)
                     report(stage + ".udp", "PASS", "udp-target-and-entry-reply-with-bridge-paused")
             elif proto == "tcp":
                 payload = await tcp_exchange(target, entry, bridge, roles, direct=direct,
@@ -934,10 +901,10 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 raise CheckFailed("role-exited-during-exchange")
     finally:
         try:
-            if bridge_watched:
-                # Retire the senders while A and B are still available. Closing the control
-                # path first could itself provoke a fresh discovery during fixture teardown.
-                await finish({name: proc for name, proc in roles.items() if name != "bridge"})
+            if reuse and reflector is not None:
+                # Drain discovery before stopping the real bridge, so teardown
+                # cannot cause another registration or another address lookup.
+                await finish({name: roles.pop(name) for name in tuple(roles) if name != "bridge"})
                 await reflector.drain()
                 stage = f"p2p.{profile}.{matrix}.discovery"
                 report(stage, "INFO",
@@ -950,10 +917,11 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                         report(stage, "PASS", "one-answer-per-role-and-no-new-hello")
                     else:
                         report(stage, "BLOCKED", "two-target-tcp-flow-unproven")
-            else:
-                await finish(roles)
         finally:
-            await control.aclose()
+            try:
+                await finish(roles)
+            finally:
+                await control.aclose()
     if single_session and reflector.late_hellos:
         raise CheckFailed("reuse-attempted-new-address-discovery")
 
@@ -2065,7 +2033,8 @@ async def dns_parent_case(binary, parent_binary, proto, destination, seen, event
             await spawn(roles, name, binary, [
                 "dns", "-p", f"{host}:{port}", "--default", mode, "-P", upstream,
                 "-S", proto, "-T", "tcp", "-A", auth, "--timeout", "1200", "--hosts", str(hosts),
-                "-q", f"{destination[0]}#{destination[1]}", "--forward", str(rules), *send,
+                "-q", destination[0] if destination[1] == 53 else f"{destination[0]}#{destination[1]}",
+                "--forward", str(rules), *send,
             ], work)
 
         with contextlib.ExitStack() as stack:
@@ -2391,6 +2360,8 @@ class DialOperation(ConnectProgress):
     def explicit_failure(self):
         if self.error == "peer-eof":
             return self.phase in ("connect-reply", "payload-reply")
+        if self.error == "peer-reset":
+            return self.phase == "payload-reply" and self.status in ("socks-0", "http-200")
         if self.phase != "connect-reply":
             return False
         # A complete server/gateway or SOCKS dial rejection is observable.
@@ -2492,6 +2463,52 @@ def dns_cli_state(proc, port, proto="tcp"):
     except OSError:
         return "cli-ownership-unavailable"
     return "owned-listener-live" if listening else "owned-listener-missing"
+
+
+async def dns_http_cname_retry(binary, resolver, work, records, promotions, events, *, recover):
+    name = f"{secrets.token_hex(12)}.dial.test"
+    alias, canonical = dns_name(name), dns_name(f"target.{name}")
+    cname = dns_record(b"\xc0\x0c", 5, canonical)
+    roles = {}
+    start = len(events)
+    async with contextlib.AsyncExitStack() as stack:
+        origin = DialOrigin(stack, "cname-split", roles, host=LOOPBACK)
+        trial = DialTrial(name, alias, canonical, origin)
+        records[DIAL_DNS_SOURCE, alias] = {5: (cname,)}
+        published = (cname, dns_record(canonical, 1, origin.address))
+        if recover:
+            promotions[alias] = published
+        stack.push_async_callback(finish, roles)
+        with socket.socket() as guard:
+            guard.bind((LOOPBACK, 0))
+            host, port = guard.getsockname()
+        await spawn(roles, "entry", binary, ["http", "-p", f"{host}:{port}", "--dns-ttl", "30",
+                    "--dns-address", f"{resolver[0]}:{resolver[1]}"], work)
+        await asyncio.sleep(BRIDGE_HEAD_START)
+        await dns_dial_connect("http", port, trial)
+        if dns_cli_state(roles["entry"], port) != "owned-listener-live":
+            raise CheckFailed("http-listener-unavailable-after-connect")
+    op, = trial.operations
+    queries = [q for q in events[start:] if q.name == alias]
+    if not origin.sealed or origin.error or not queries or any(op.query_window(q) != "in-op" for q in queries):
+        raise CheckFailed("cold-alias-origin-or-query-window-unconfirmed")
+    for typ in (1, 28):
+        custom = [q for q in queries if q.typ == typ and q.source == DIAL_DNS_SOURCE]
+        system = [q for q in queries if q.typ == typ and q.source == 1]
+        if (not custom or custom[0].records != (cname,) or not system or system[0].received < custom[0].sent
+                or any(q.rcode != 3 or q.records for q in system)):
+            raise CheckFailed("cold-alias-first-lookup-unconfirmed")
+        if len(custom) == 1 and op.status == "http-502" and not origin.connections:
+            raise CheckFailed("cold-alias-only-one-lookup-then-http-502")
+        expected = published if recover and typ == 1 else (cname,)
+        if (len(custom) != 2 or len(system) != (1 if recover else 2) or custom[1].records != expected
+                or custom[1].received < system[0].sent):
+            raise CheckFailed("cold-alias-retry-lookup-order-or-answer")
+    if recover:
+        if op.error or op.status != "http-200" or op.endpoint != "configured" or origin.connections != 1 or origin.matched != 1:
+            raise CheckFailed("cold-alias-retry-did-not-deliver-origin-reply")
+    elif (op.phase, op.status, op.error, origin.connections) != ("connect-reply", "no-status", "peer-eof", 0):
+        raise CheckFailed("cold-alias-retry-did-not-close-unestablished-connect")
 
 
 async def dns_outbound_case(binary, service, servers, work, dial_records, events, seen, fixture_errors, split_fixtures):
@@ -2867,6 +2884,11 @@ async def dns_cache_restart(binaries, destination, seen, work):
     hosts = Path(work) / "reload.hosts"
     host = f"{tag}.reload.test"
     hosts.write_text(f"192.0.2.21 {host}\n")
+    forward = Path(work) / "reload.rules"
+    # Both CLIs reach this resolver on an explicit forward rule. The separate
+    # default-direct cases exercise -q with a nonstandard port on its own.
+    forward.write_text("".join(f"*.{zone}.test {destination[0]}:{destination[1]}\n"
+                               for zone in ("saved", "https", "vendor")))
     host_question = dns_question(host)
     probes = [(dns_question(f"{tag}.saved.test"), b"", socket.inet_aton("192.0.2.3")),
               (dns_question(f"{tag}.https.test", 65), opt, b"\x00\x01\x00"),
@@ -2877,7 +2899,7 @@ async def dns_cache_restart(binaries, destination, seen, work):
             host, port = tcp.getsockname()
         await spawn(roles, role, binaries[label], [
             "dns", "--default", "direct", "-p", f"{host}:{port}", "-q", f"{destination[0]}#{destination[1]}",
-            "-f", str(path), "-e", "240", "--hosts", str(hosts),
+            "-f", str(path), "-e", "240", "--hosts", str(hosts), "--forward", str(forward),
         ], work, capture=label == "L")
         if label == "L":
             if await listener_port(roles[role]) != port:
@@ -2979,6 +3001,29 @@ async def dns_race_exchange(entry, question, winner, races):
         race.release()
 
 
+async def dns_cache_idle(entry, seen):
+    tag = secrets.token_hex(8)
+    hot, idle = (dns_question(f"{tag}-{kind}.cache-idle.direct.test") for kind in ("hot", "idle"))
+    loop = asyncio.get_running_loop()
+
+    async def check(q, tid, count, reason):
+        answer = await dns_exchange(entry, q, tid)
+        routes = {(source, transport): n for (question, source, transport), n in seen.items() if question == q}
+        if answer != (47, bytes((192, 0, 2, count))) or routes != {(3, "udp"): count}:
+            raise CheckFailed(reason)
+
+    await check(hot, 110, 1, "cache-first-query")
+    await check(idle, 111, 1, "cache-idle-control-first-query")
+    started = loop.time()
+    await asyncio.sleep(2)
+    await check(hot, 112, 1, "cache-hit-before-original-expiry")
+    await asyncio.sleep(max(0, started + 4.4 - loop.time()))
+    await check(idle, 113, 2, "untouched-cache-entry-did-not-expire")
+    await check(hot, 114, 1, "active-cache-entry-requeried-before-idle-expiry")
+    await asyncio.sleep(4.4)
+    await check(hot, 115, 2, "previously-active-cache-entry-did-not-expire-when-idle")
+
+
 DNS_SD_SUFFIX = b"\x04_ipp\x04_tcp\x05dnssd\x04test\0"
 DNS_SD_TXT = b"\x0coffice.print" + DNS_SD_SUFFIX + b"\x00\x10\x00\x01"
 DNS_SD_TWO_LABELS = b"\x06office\x05print" + DNS_SD_SUFFIX + b"\x00\x10\x00\x01"
@@ -3023,14 +3068,14 @@ async def start_dns_entries(binary, label, roles, work, hosts, rules, servers):
     entries = {}
     with contextlib.ExitStack() as sockets:
         guards = {}
-        for role in ("system", "direct", "q-race"):
+        for role in ("system", "direct", "direct-port", "q-race"):
             tcp, udp = sockets.enter_context(dns_listen_sockets())
             guards[role], entries[role] = (tcp, udp), tcp.getsockname()
         for role, (tcp, udp) in guards.items():
             cwd = Path(work) / f"dns-{label}-{role}"
             cwd.mkdir()
-            destinations = servers[1:3] if role == "q-race" else [servers[2]]
-            remote = ",".join(f"{host}#{port}" for host, port in destinations)
+            destinations = servers[1:3] if role == "q-race" else [servers[3 if role == "direct-port" else 2]]
+            remote = ",".join(host if port == 53 else f"{host}#{port}" for host, port in destinations)
             tcp.close()
             udp.close()
             await spawn(roles, role, binary, [
@@ -3041,15 +3086,17 @@ async def start_dns_entries(binary, label, roles, work, hosts, rules, servers):
     return entries
 
 
-async def dns_suite(binaries, work):
+async def dns_suite(binaries, work, *, http_retry_only=False):
     loop = asyncio.get_running_loop()
     seen = Counter()
     secret = secrets.token_bytes(13)
     dial_records = {}
+    promotions = {}
     dial_events, fixture_errors = [], []
     races, parent_checks = {}, {}
     sd_answers, sd_events = {}, []
     dial_suffix = dns_name("dial.test")[:-1]
+    cache_idle_suffix = dns_name("cache-idle.direct.test")
     empty_suffix = dns_name("empty-parent.test")
     exact_empty_suffix = dns_name(EXACT_EMPTY_SUFFIX)
     nameservers = [line.split()[1] for line in Path("/etc/resolv.conf").read_text().splitlines()
@@ -3102,6 +3149,9 @@ async def dns_suite(binaries, work):
                 event.tcp_frame = struct.pack("!H", len(reply)) + reply
             return reply, event, None
         if dial_suffix in name:
+            # Publish the recovered address only after the first system lookup.
+            if source == 1 and typ in (1, 28) and cls == 1 and name in promotions:
+                dial_records[DIAL_DNS_SOURCE, name][1] = promotions.pop(name)
             # Only the recovery alias has a system A, distinct from the configured canonical A.
             zone = dial_records.get((source, name))
             records = ()
@@ -3115,6 +3165,8 @@ async def dns_suite(binaries, work):
         race = races.get(normalized)
         if race is not None and source in race.answers:
             data = race.answers[source]
+        elif name.endswith(cache_idle_suffix) and typ == 1:
+            data = bytes((192, 0, 2, seen[normalized, source, transport] % 256))
         elif typ == 1:
             data = socket.inet_aton(f"192.0.2.{source}")
         elif typ == 28:
@@ -3137,10 +3189,18 @@ async def dns_suite(binaries, work):
     class Resolver(asyncio.DatagramProtocol):
         def __init__(self, source):
             self.source = source
+            self.closed = loop.create_future()
 
         def connection_made(self, transport):
             self.transport = transport
             self.port = transport.get_extra_info("sockname")[1]
+
+        def connection_lost(self, exc):
+            self.closed.set_result(None)
+
+        async def close(self):
+            self.transport.close()
+            await self.closed
 
         def error_received(self, exc):
             fixture_errors.append("fixture-udp-io")
@@ -3191,26 +3251,40 @@ async def dns_suite(binaries, work):
 
     async with contextlib.AsyncExitStack() as cleanup:
         servers = []
-        for source, addr in enumerate((("127.0.0.7", 53), (LOOPBACK, 0), ("127.0.0.8", 0)), 1):
-            udp, _ = await loop.create_datagram_endpoint(lambda s=source: Resolver(s), local_addr=addr)
-            cleanup.callback(udp.close)
+        # Reserve separate IPs for -q host and -q host#port. Nothing serves
+        # port 53 on the high-port resolver's IP.
+        for source, addr in ((1, ("127.0.0.7", 53)), (2, ("127.0.0.9", 53)),
+                             (3, ("127.0.0.8", 53)), (3, ("127.0.0.10", 0))):
+            udp, protocol = await loop.create_datagram_endpoint(lambda s=source: Resolver(s), local_addr=addr)
+            cleanup.push_async_callback(protocol.close)
             host, port = udp.get_extra_info("sockname")
             tcp = await asyncio.start_server(lambda r, w, s=source: resolver_tcp(r, w, s), host, port)
             await cleanup.enter_async_context(tcp)
             servers.append((host, port))
+        failed = False
+        for label, binary in binaries.items():
+            for profile, recover in (("recovered", True), ("missing", False)):
+                status = await check_stage(f"dns.http-cname-retry.{profile}.{label}",
+                    dns_http_cname_retry(binary, servers[3], work, dial_records,
+                                         promotions, dial_events, recover=recover),
+                    "second-lookup-and-origin-reply" if recover else "second-lookup-then-eof-without-origin",
+                    baseline=label == "U", timeout=BRIDGE_HEAD_START + EXCHANGE_TIMEOUT + 3)
+                failed |= bool(status)
+        if http_retry_only:
+            return int(failed)
         rule_server = f"{servers[1][0]}:{servers[1][1]}"
         rule_pair = ",".join(f"{host}:{port}" for host, port in servers[1:3])
         tag = secrets.token_hex(8)
         overlap, forward_only = (f"{tag}-{name}.policy.test" for name in ("both", "forward"))
         rules = Path(work) / "policy-forward.rules"
         rules.write_text(f"first.test {rule_server}\n*.inherited.test\n**.route.test\n"
-                         "exact.route.test direct\n*.direct.test direct\nshadow.test direct\nisolated.policy.test proxy\n"
+                         "exact.route.test direct\n*.direct.test direct\n*.cache-idle.direct.test direct\n"
+                         "shadow.test direct\nisolated.policy.test proxy\n"
                          f"{overlap} {rule_server}\n{forward_only} {rule_server}\n*.race-rule.test {rule_pair}\n",
                          encoding="ascii")
         hosts = Path(work) / "policy-hosts.txt"
         hosts.write_text(f"192.0.2.40 **.shadow.test\n192.0.2.41 exact.shadow.test\n192.0.2.42 {overlap}\n",
                          encoding="ascii")
-        failed = False
         split_results = {}
         split_fixtures = {service: {profile: SplitDialFixture(cleanup, profile) for profile in DIAL_SPLIT_PROFILES}
                           for service in ("http", "socks", "sps")}
@@ -3232,6 +3306,7 @@ async def dns_suite(binaries, work):
                     ("hosts-before-forward", overlap, 1, 42), ("forward-only", forward_only, 1, 2),
                     ("default-system", f"{token}.default-system.test", 1, 1),
                     ("default-direct", f"{token}.default-direct.test", 1, 3),
+                    ("default-direct-hash-port", f"{token}.high-port.test", 1, 3),
                     ("inherited", f"{token}.inherited.test", 1, 2), ("direct", f"{token}.direct.test", 1, 3),
                     ("system-txt", f"{token}.system.test", 16, 1), ("system-opaque", f"{token}.system.test", 65280, 1),
                     ("tcp-listener-txt", f"{token}-tcp.direct.test", 16, 3),
@@ -3248,7 +3323,7 @@ async def dns_suite(binaries, work):
                     )
                     error = None
                     try:
-                        addr = entries["direct"] if profile == "default-direct" else entry
+                        addr = {"default-direct": entries["direct"], "default-direct-hash-port": entries["direct-port"]}.get(profile, entry)
                         ingress = "tcp" if profile == "tcp-listener-txt" else "udp"
                         _, data = await dns_exchange(addr, question, secrets.randbits(16), transport=ingress)
                         routes = {s for q, s, _ in seen - before if q == question}
@@ -3276,24 +3351,13 @@ async def dns_suite(binaries, work):
                     sd_error = None
                 stage = f"dns.cache.{label}"
                 try:
-                    question = dns_question(f"{token}-cache.direct.test")
-                    expected = (47, socket.inet_aton("192.0.2.3"))
-                    first = await dns_exchange(entry, question, 110)
-                    started = loop.time()
-                    await asyncio.sleep(1.1)
-                    again = await dns_exchange(entry, question, 111)
-                    if first != expected or again != expected or seen[question, 3, "udp"] != 1:
-                        raise CheckFailed("dns-cache-id-ttl-or-upstream-count")
-                    await asyncio.sleep(max(0, started + 4.2 - loop.time()))
-                    fresh = await dns_exchange(entry, question, 112)
-                    if fresh != expected or seen[question, 3, "udp"] != 2:
-                        raise CheckFailed("dns-cache-expiry")
+                    await dns_cache_idle(entry, seen)
                 except (OSError, CheckFailed) as exc:
                     report(stage, "BASELINE_FAIL" if label == "U" else "FAIL",
                            str(exc) if isinstance(exc, CheckFailed) else "dns-cache-io")
                     failed = True
                 else:
-                    report(stage, "PASS", "cache-id-ttl-and-fresh-upstream-after-expiry")
+                    report(stage, "PASS", "hit-renewal-idle-expiry-and-new-upstream-answer")
                 if label == "L":
                     question = dns_question("isolated.policy.test")
                     try:
@@ -3459,7 +3523,7 @@ async def dns_suite(binaries, work):
                     continue
                 failed = True
         try:
-            await dns_cache_restart(binaries, servers[2], seen, work)
+            await dns_cache_restart(binaries, servers[3], seen, work)
         except (OSError, CheckFailed) as exc:
             if str(exc).startswith("child-cleanup-"):
                 raise
