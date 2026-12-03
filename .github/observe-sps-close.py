@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import socket
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 
@@ -18,13 +19,14 @@ SERVERS = {"configured": "127.0.0.8", "system": "127.0.0.7"}
 
 
 class DNS:
-    def __init__(self, fixture, held):
+    def __init__(self, fixture, held, mixed):
         self.loop = asyncio.get_running_loop()
         self.names = {s["dns_name"](fixture.name): "alias", fixture.canonical: "canonical"}
         self.cname = s["dns_record"](b"\xc0\x0c", 5, fixture.canonical)
         address = fixture.listeners["configured"].getsockname()[0]
         self.address = s["dns_record"](b"\xc0\x0c", 1, socket.inet_aton(address))
         self.held = held
+        self.mixed = mixed
         self.pending = []
         self.timer = None
         self.released_by = None
@@ -71,7 +73,7 @@ class DNS:
                 record, rcode = b"", 3
                 if source == "configured" and cls == 1:
                     if role == "alias":
-                        record, rcode = self.cname, 0
+                        record, rcode = (b"", 2) if self.mixed and typ == 28 else (self.cname, 0)
                     elif role == "canonical":
                         record, rcode = self.address if typ == 1 else b"", 0
                 wire = struct.pack("!6H", tid, 0x8180 | rcode, 1, bool(record), 0, 0)
@@ -122,8 +124,8 @@ async def client(entry, fixture, origin, dns, held, progress, times):
 
 
 async def observe(label, binary, mode, fixture):
-    held = mode == "held-system-payload"
-    dns = DNS(fixture, held)
+    held = mode != "no-payload"
+    dns = DNS(fixture, held, mode == "held-mixed-failure")
     progress = s["ConnectProgress"]()
     roles, times = {}, {}
     loop = asyncio.get_running_loop()
@@ -188,12 +190,13 @@ async def observe(label, binary, mode, fixture):
 
 
 async def main():
-    binaries = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/new"))
+    candidate = sys.argv[1] if len(sys.argv) == 2 else "/suite/new"
+    binaries = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate=candidate))
     lines = (line.split("#", 1)[0].split() for line in Path("/etc/resolv.conf").read_text().splitlines())
     if [fields[1:] for fields in lines if fields[:1] == ["nameserver"]] != [["127.0.0.7"]]:
         raise Fail("isolated-system-resolver-required")
     complete = True
-    for mode in ("held-system-payload", "no-payload"):
+    for mode in ("held-system-payload", "no-payload", "held-mixed-failure"):
         with contextlib.ExitStack() as common:
             fixture = s["SplitDialFixture"](common, "cname-split")
             for label, binary in binaries.items():

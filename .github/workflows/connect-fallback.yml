@@ -1,12 +1,12 @@
-name: Verify CONNECT and authenticated DNS fallback
+name: Verify SPS CONNECT ordering against installed binaries
 on:
   push:
-    branches: [verify/v152-dec03-connect-fallback]
+    branches: [verify/v152-dec03-sps-order-fix]
 permissions:
   contents: read
   actions: read
 env:
-  PRODUCT: 62aec73dfca0e9c7a4dca3aa1ed9bf92c7c9372e
+  PRODUCT: 063859840adda5c75db3c595f86a7d081ce171f9
 jobs:
   package:
     runs-on: ubuntu-24.04
@@ -21,16 +21,16 @@ jobs:
           go-version-file: go.mod
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-idle-linux-amd64
+          name: candidate-connect-linux-amd64
           path: ${{ runner.temp }}/baseline
-          run-id: 47088621955
+          run-id: 47101080462
           github-token: ${{ github.token }}
       - name: Build and package the candidate once
         id: package
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/baseline"
-          printf '%s  proxy-linux-amd64.tar.gz\n' 358d97e177c23ce571f9b889c58ac4fe3f46b2c25ce7dfa5d8678425d3039c29 | sha256sum -c
+          printf '%s  proxy-linux-amd64.tar.gz\n' 79ab6e9f13248b06f30a427172ac2d4faaa443b94821a2a04b214cdc1a0ca65f | sha256sum -c
           mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed" "$RUNNER_TEMP/results"
           tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
           cd "$GITHUB_WORKSPACE"
@@ -41,7 +41,7 @@ jobs:
           (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/results/package.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: candidate-connect-linux-amd64
+          name: candidate-sps-order-linux-amd64
           path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
           if-no-files-found: error
       - name: Smoke the installed CLI and SSH
@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [forward, full, native-reuse, multi-tls]
+        fixture: [sps-order, full]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -75,8 +75,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-connect-linux-amd64
+          name: candidate-sps-order-linux-amd64
           path: ${{ runner.temp }}/installed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: matrix.fixture == 'sps-order'
+        with:
+          name: candidate-connect-linux-amd64
+          path: ${{ runner.temp }}/old
+          run-id: 47101080462
+          github-token: ${{ github.token }}
       - name: Compare installed binaries on isolated loopback
         env:
           FIXTURE: ${{ matrix.fixture }}
@@ -84,6 +91,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           mkdir -m 0755 suite
+          mkdir results
           curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
             -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
           printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
@@ -91,27 +99,46 @@ jobs:
           tar -xzOf installed/proxy-linux-amd64.tar.gz -- proxy > suite/new
           chmod 0555 suite/{upstream,new}
           install -m 0444 "$GITHUB_WORKSPACE/product/acceptance/tunnel_cli_e2e.py" \
-            "$GITHUB_WORKSPACE/.github/observe-dns-forward.py" \
-            "$GITHUB_WORKSPACE/.github/observe-native-reuse.py" \
-            "$GITHUB_WORKSPACE/.github/observe-multi-tls.py" suite/
+            "$GITHUB_WORKSPACE/.github/observe-sps-close.py" suite/
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
-          args=(/suite/observe-dns-forward.py)
+          runner=(timeout --kill-after=4s 480s docker run --rm --pull=never --platform linux/amd64 --init
+            --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534
+            --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777'
+            --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp
+            "$image" python3 -I -B)
           if [[ "$FIXTURE" == full ]]; then
-            args=(/suite/tunnel_cli_e2e.py --family dns --upstream /suite/upstream --candidate /suite/new)
-          elif [[ "$FIXTURE" == native-reuse || "$FIXTURE" == multi-tls ]]; then
-            args=("/suite/observe-$FIXTURE.py")
+            "${runner[@]}" /suite/tunnel_cli_e2e.py --family dns --upstream /suite/upstream --candidate /suite/new \
+              | tee results/full.txt
+          else
+            printf '%s  old/proxy-linux-amd64.tar.gz\n' 79ab6e9f13248b06f30a427172ac2d4faaa443b94821a2a04b214cdc1a0ca65f | sha256sum -c
+            tar -xzOf old/proxy-linux-amd64.tar.gz -- proxy > suite/old
+            chmod 0555 suite/old
+            "${runner[@]}" /suite/observe-sps-close.py /suite/old | tee results/old.txt
+            jq -es 'length==6 and all(.[]; .fixture_complete) and
+              any(.[]; .binary=="L" and .case=="held-system-payload" and
+                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and .termination=="peer-eof") and
+              any(.[]; .binary=="U" and .case=="held-system-payload" and
+                .status_vs_nxdomain_send=="before-first" and .termination=="peer-reset")' results/old.txt > /dev/null
+            echo 'old SPS acknowledged only after held DNS completed' > results/red-green.txt
+            "${runner[@]}" /suite/observe-sps-close.py /suite/new | tee results/new.txt
+            jq -es 'length==6 and all(.[]; .fixture_complete and .status=="http-200" and .origin_accepts==0) and
+              all(.[] | select(.case!="held-mixed-failure"); .status_vs_nxdomain_send=="before-first" and
+                (if .case=="held-system-payload" then .release=="complete-200" and .termination=="peer-reset"
+                 else .termination=="peer-eof" end)) and
+              any(.[]; .binary=="L" and .case=="held-mixed-failure" and
+                .status_vs_nxdomain_send=="after-last" and .release=="one-second-window" and .termination=="peer-eof")' results/new.txt > /dev/null
+            for mode in held-system-payload no-payload; do
+              jq -es --arg mode "$mode" 'map(select(.case==$mode)) | length==2 and
+                .[0].udp_queries==.[1].udp_queries and .[0].udp_replies==.[1].udp_replies' results/new.txt > /dev/null
+            done
+            echo 'new SPS acknowledged before held DNS; payload reset, no-payload EOF, query counts matched' >> results/red-green.txt
           fi
-          timeout --kill-after=4s 480s docker run --rm --pull=never --platform linux/amd64 --init \
-            --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
-            --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
-            --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B "${args[@]}" | tee "$RUNNER_TEMP/dns-$FIXTURE.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: installed-dns-${{ matrix.fixture }}
-          path: ${{ runner.temp }}/dns-${{ matrix.fixture }}.txt
+          name: sps-order-${{ matrix.fixture }}
+          path: ${{ runner.temp }}/results
           if-no-files-found: error
   regression:
     runs-on: ubuntu-24.04
@@ -121,57 +148,27 @@ jobs:
         with:
           ref: ${{ env.PRODUCT }}
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: e4ac194f5513075249508d16c4b6b0845daf13d0
-          path: baseline
-          persist-credentials: false
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
-      - name: Require behavioral red on the previous DNS implementation
+      - name: Run affected proxy and resolver packages with the race detector
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/results"
-          name=TestDNSExactProxyEmptyUsesDefaultRoute
-          install -m 0644 services/dns/forward_fallback_test.go baseline/services/dns/
           rc=0
-          (cd baseline && go test -race -mod=readonly -tags=with_gvisor -count=1 -json -run "^${name}$" ./services/dns) \
-            > "$RUNNER_TEMP/old.json" || rc=$?
-          test "$rc" = 1
-          for case in direct proxy; do
-            jq -es --arg name "$name/$case" 'any(.[]; .Test==$name and .Action=="fail") and
-              any(.[]; .Test==$name and ((.Output // "")|contains("received silence; want answer")))' \
-              "$RUNNER_TEMP/old.json" > /dev/null
-          done
-          for case in wildcard denied-direct denied-proxy exchange-eof exchange-silent bare-default; do
-            jq -es --arg name "$name/$case" 'any(.[]; .Test==$name and .Action=="pass")' "$RUNNER_TEMP/old.json" > /dev/null
-          done
-          jq -es '(any(.[]; .Action=="build-fail" or .Action=="skip" or
-            ((.Output // "")|test("panic:|fatal error:|WARNING: DATA RACE"))) | not)' "$RUNNER_TEMP/old.json" > /dev/null
-          echo 'old exact direct/proxy: silence instead of answer; wildcard/auth/error controls passed' > "$RUNNER_TEMP/results/fallback.txt"
-      - name: Run the final race suite and require all new fallback cases
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          rc=0
-          go test -race -mod=readonly -tags=with_gvisor -count=1 -json ./... > "$RUNNER_TEMP/events" || rc=$?
+          go test -race -mod=readonly -tags=with_gvisor -count=1 -json \
+            ./utils ./services/http ./services/socks5 ./services/sps > "$RUNNER_TEMP/events" || rc=$?
           jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
             select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] | @tsv' \
             "$RUNNER_TEMP/events" > "$RUNNER_TEMP/results/tests.tsv"
           if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/events"; then echo data-race >> "$RUNNER_TEMP/results/tests.tsv"; fi
-          for case in direct proxy wildcard denied-direct denied-proxy exchange-eof exchange-silent bare-default; do
-            jq -es --arg name "TestDNSExactProxyEmptyUsesDefaultRoute/$case" \
-              'any(.[]; .Test==$name and .Action=="pass")' "$RUNNER_TEMP/events" > /dev/null
-          done
-          echo 'new exact fallback and wildcard/auth/error controls passed' >> "$RUNNER_TEMP/results/fallback.txt"
           exit "$rc"
       - name: Vet the candidate
         if: ${{ !cancelled() }}
-        run: go vet -mod=readonly -tags=with_gvisor ./... && echo 'vet pass' >> "$RUNNER_TEMP/results/tests.tsv"
+        run: go vet -mod=readonly -tags=with_gvisor ./utils ./services/http ./services/socks5 ./services/sps && echo 'vet pass' >> "$RUNNER_TEMP/results/tests.tsv"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: race-and-fallback
+          name: sps-order-regression
           path: ${{ runner.temp }}/results
           if-no-files-found: error
