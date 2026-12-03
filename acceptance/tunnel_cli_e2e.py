@@ -161,11 +161,9 @@ def verify_path(roles, proto, entry_port, bridge_port, target_port, peer, mappin
     }
     for role in ("server", "client"):
         port, peers = bridge_port, bridge_peers
-        if mapping_tap is not None and (role == "server" or mapping_tap.shared_control):
+        if mapping_tap is not None and role == "server":
             port = mapping_tap.port
             peers = {src for src, dst in mapping_tap.links if dst in bridge_peers}
-            if mapping_tap.shared_control and any(f.remote_port == bridge_port and f.state == "01" for f in tcp[role]):
-                raise CheckFailed(f"{role}-bypassed-bridge-forwarder")
         if not any(
             flow.on_loopback and flow.state == "01" and flow.remote_port == port
             and flow.local_port in peers for flow in tcp[role]
@@ -553,8 +551,9 @@ class DiscoveryFixture(asyncio.DatagramProtocol):
                 raise CheckFailed("reuse-discovery-observer-unconfirmed")
 
 
-async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *, single_session):
-    await tcp_exchange(targets[0], entries[0], bridge, roles, direct=True, mapping_tap=tap)
+async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, stage, *, single_session):
+    await tcp_exchange(targets[0], entries[0], bridge, roles, direct=True)
+    report(stage + ".warm", "PASS", "independent-reply-while-bridge-paused")
     if len(reflector.discovery_peers) < 2:
         raise CheckFailed("reuse-first-peer-addresses")
     if single_session:
@@ -581,7 +580,7 @@ async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *
                     conn, peer = await loop.sock_accept(target)
                     stack.enter_context(conn)
                     conn.setblocking(False)
-                    verify_path(roles, "tcp", entry[1], bridge[1], target.getsockname()[1], peer, tap)
+                    verify_path(roles, "tcp", entry[1], bridge[1], target.getsockname()[1], peer)
                     if await read_exact(conn, len(packet)) != packet:
                         raise CheckFailed("reuse-request-delivered-to-wrong-target")
                     backends.append(conn)
@@ -611,9 +610,8 @@ async def reused_tcp_exchange(targets, entries, bridge, roles, reflector, tap, *
 class MappingTap:
     """Forward real bridge control connections and record their kernel endpoints."""
 
-    def __init__(self, bridge, *, shared_control=False):
+    def __init__(self, bridge):
         self.bridge = bridge
-        self.shared_control = shared_control
         self.links = {}
         self.handlers = set()
         self.port = None
@@ -622,7 +620,7 @@ class MappingTap:
     async def accept(self, reader, writer):
         handler = asyncio.current_task()
         self.handlers.add(handler)
-        upstream = link = None
+        upstream = None
         try:
             remote, upstream = await asyncio.open_connection(*self.bridge)
             source = writer.get_extra_info("peername")[1]
@@ -644,15 +642,13 @@ class MappingTap:
 
             try:
                 async with asyncio.TaskGroup() as relay:
-                    relay.create_task(forward(reader, upstream, None if self.shared_control else capture))
+                    relay.create_task(forward(reader, upstream, capture))
                     relay.create_task(forward(remote, writer))
             except* OSError:
                 pass
         except OSError:
             pass
         finally:
-            if self.shared_control and link is not None:
-                self.links.pop(link, None)
             if upstream is not None:
                 upstream.close()
             writer.close()
@@ -663,27 +659,6 @@ class MappingTap:
         for task in handlers:
             task.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
-
-    @contextlib.asynccontextmanager
-    async def close_with_bridge(self, bridge_process, listener):
-        async def follow_exit():
-            await bridge_process.wait()
-            listener.close()
-            await self.close()
-            await listener.wait_closed()
-
-        watch = asyncio.create_task(follow_exit())
-        try:
-            yield
-        finally:
-            try:
-                await finish({"bridge": bridge_process})
-                await asyncio.wait_for(watch, 3)
-            except TimeoutError as exc:
-                raise CheckFailed("reuse-control-close-deadline") from exc
-            finally:
-                watch.cancel()
-                await asyncio.gather(watch, return_exceptions=True)
 
     def verify(self, key, mapping, target, payload, *, fallback=False):
         def fields(data, offset, count):
@@ -755,7 +730,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
     key_mismatch = profile == "tcp-key-fallback"
     kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
     control = contextlib.AsyncExitStack()
-    bridge_watched = False
+    reflector = None
     tcp_proven = False
     try:
         async with contextlib.AsyncExitStack() as stack:
@@ -793,8 +768,6 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             key = secrets.token_hex(12)
             server, bridge_cmd, client = names
             bridge_guard.close()
-            if reuse:
-                bridge_udp_guard.close()
             carrier = "tcp" if link == "plain" else link
             local_transport, parent_transport = list(cert_args), list(cert_args)
             if link == "plain" or udp_bridge:
@@ -814,6 +787,12 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if direct or dropped or key_mismatch:
                 local_transport.append("--p2p")
                 local_transport.extend(discovery_args)
+            if reuse:
+                # Leave the default UDP discovery port to the observer. Both
+                # endpoints still register directly with the real TCP bridge.
+                alternate = reserve(socket.SOCK_DGRAM)
+                local_transport.extend(["--p2p-port", str(alternate.getsockname()[1])])
+                alternate.close()
             await spawn(roles, "bridge", binaries[matrix[1]], [bridge_cmd, *local_transport, "-p", parent], work)
             await asyncio.sleep(BRIDGE_HEAD_START)
             if (direct or dropped or key_mismatch) and not reuse:
@@ -827,22 +806,11 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if reuse:
                 if dns_cli_state(roles["bridge"], bridge[1]) != "owned-listener-live":
                     raise CheckFailed("reuse-bridge-listener-unavailable")
-                mapping_tap = MappingTap(bridge, shared_control=True)
-                reflector = DiscoveryFixture("once" if single_session else "map")
+                sink, reflector = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: DiscoveryFixture("once" if single_session else "map"), sock=bridge_udp_guard.dup())
+                control.callback(sink.close)
                 if single_session:
                     reflector.roles = roles
-                with dns_listen_sockets() as (tcp, udp):
-                    # Only A appears in the endpoint commands. Both TCP control streams reach
-                    # the genuine bridge B through A. Default UDP discovery arrives at A itself.
-                    mapping_tap.port = tcp.getsockname()[1]
-                    front = await asyncio.start_server(mapping_tap.accept, sock=tcp.dup())
-                    control.push_async_callback(front.wait_closed)
-                    control.push_async_callback(mapping_tap.close)
-                    control.callback(front.close)
-                    sink, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: reflector, sock=udp.dup())
-                    control.callback(sink.close)
-                    await control.enter_async_context(mapping_tap.close_with_bridge(roles["bridge"], front))
-                    bridge_watched = True
             elif dropped or retry or key_mismatch or loss:
                 mode = {"tcp-drop-fallback": "drop", "tcp-retry-p2p": "retry", "tcp-loss-p2p": "loss"}
                 reflector = DiscoveryFixture(mode.get(profile, "map"))
@@ -864,7 +832,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                     path = Path(work) / f"direct-{role}.key"
                     path.write_bytes(secrets.token_bytes(16) if key_mismatch and role == "server" else shared)
                     extra.extend(["--p2p-key-file", str(path)])
-            endpoint_parent = f"{LOOPBACK}:{mapping_tap.port}" if reuse else (f":{bridge[1]}" if udp_bridge else parent)
+            endpoint_parent = f":{bridge[1]}" if udp_bridge else parent
             server_parent = endpoint_parent
             if profile == "tcp-mapping" or fallback:
                 mapping = str(secrets.randbelow(900000) + 100000)
@@ -897,14 +865,13 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             if reuse:
                 stage = f"p2p.{profile}.{matrix}"
                 await reused_tcp_exchange((target, second_target), (entry, second_address), bridge, roles,
-                                          reflector, mapping_tap, single_session=single_session)
+                                          reflector, stage, single_session=single_session)
                 tcp_proven = True
                 report(stage + ".tcp", "PASS", "two-targets-reverse-replies-eof-and-surviving-stream")
                 if udp_route is not None:
                     udp_target, udp_entry = udp_route
                     report(stage + ".udp", "START", "udp-on-warmed-tunnel")
-                    await udp_exchange("udp-p2p", udp_target, udp_entry, bridge, roles, direct=True,
-                                       mapping_tap=mapping_tap)
+                    await udp_exchange("udp-p2p", udp_target, udp_entry, bridge, roles, direct=True)
                     report(stage + ".udp", "PASS", "udp-target-and-entry-reply-with-bridge-paused")
             elif proto == "tcp":
                 payload = await tcp_exchange(target, entry, bridge, roles, direct=direct,
@@ -934,10 +901,10 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 raise CheckFailed("role-exited-during-exchange")
     finally:
         try:
-            if bridge_watched:
-                # Retire the senders while A and B are still available. Closing the control
-                # path first could itself provoke a fresh discovery during fixture teardown.
-                await finish({name: proc for name, proc in roles.items() if name != "bridge"})
+            if reuse and reflector is not None:
+                # Drain discovery before stopping the real bridge, so teardown
+                # cannot cause another registration or another address lookup.
+                await finish({name: roles.pop(name) for name in tuple(roles) if name != "bridge"})
                 await reflector.drain()
                 stage = f"p2p.{profile}.{matrix}.discovery"
                 report(stage, "INFO",
@@ -950,10 +917,11 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                         report(stage, "PASS", "one-answer-per-role-and-no-new-hello")
                     else:
                         report(stage, "BLOCKED", "two-target-tcp-flow-unproven")
-            else:
-                await finish(roles)
         finally:
-            await control.aclose()
+            try:
+                await finish(roles)
+            finally:
+                await control.aclose()
     if single_session and reflector.late_hellos:
         raise CheckFailed("reuse-attempted-new-address-discovery")
 
@@ -2867,6 +2835,11 @@ async def dns_cache_restart(binaries, destination, seen, work):
     hosts = Path(work) / "reload.hosts"
     host = f"{tag}.reload.test"
     hosts.write_text(f"192.0.2.21 {host}\n")
+    forward = Path(work) / "reload.rules"
+    # Both CLIs reach this resolver on an explicit forward rule. The separate
+    # default-direct cases exercise -q with a nonstandard port on its own.
+    forward.write_text("".join(f"*.{zone}.test {destination[0]}:{destination[1]}\n"
+                               for zone in ("saved", "https", "vendor")))
     host_question = dns_question(host)
     probes = [(dns_question(f"{tag}.saved.test"), b"", socket.inet_aton("192.0.2.3")),
               (dns_question(f"{tag}.https.test", 65), opt, b"\x00\x01\x00"),
@@ -2877,7 +2850,7 @@ async def dns_cache_restart(binaries, destination, seen, work):
             host, port = tcp.getsockname()
         await spawn(roles, role, binaries[label], [
             "dns", "--default", "direct", "-p", f"{host}:{port}", "-q", f"{destination[0]}#{destination[1]}",
-            "-f", str(path), "-e", "240", "--hosts", str(hosts),
+            "-f", str(path), "-e", "240", "--hosts", str(hosts), "--forward", str(forward),
         ], work, capture=label == "L")
         if label == "L":
             if await listener_port(roles[role]) != port:

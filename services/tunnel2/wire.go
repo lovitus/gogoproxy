@@ -216,6 +216,10 @@ func relayTCP(ctx context.Context, a, b net.Conn) {
 			if half, ok := dst.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
 				return
 			}
+			if sender, ok := dst.(interface{ WaitForDelivery(context.Context) error }); ok {
+				// Raw KCP has no FIN. Let the final payload reach the peer before teardown.
+				_ = sender.WaitForDelivery(ctx)
+			}
 		}
 		closeBoth()
 	}
