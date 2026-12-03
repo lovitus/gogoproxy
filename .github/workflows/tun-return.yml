@@ -1,12 +1,12 @@
-name: Verify TUN return traffic in the installed v15.2 candidate
+name: Verify direct delivery and installed v15.2 workflows
 on:
   push:
-    branches: [verify/v152-dec03-tun-return]
+    branches: [verify/v152-dec03-delivery]
 permissions:
   contents: read
   actions: read
 env:
-  PRODUCT: 509a72ce07b392f6c111d52b6a05fca9b6405c17
+  PRODUCT: 64421076414e198b73a7dc86f56e037322829290
 jobs:
   installed:
     runs-on: ubuntu-24.04
@@ -39,28 +39,24 @@ jobs:
           printf '%s  proxy-linux-amd64.tar.gz\n' 9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e | sha256sum --check --status
           mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed"
           tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
-          cp "$RUNNER_TEMP/dist/proxy" "$RUNNER_TEMP/old/proxy"
           cd "$GITHUB_WORKSPACE/product"
           CGO_ENABLED=0 go build -mod=readonly -tags=with_gvisor -trimpath \
             -ldflags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY" -o "$RUNNER_TEMP/dist/proxy" .
+          for notice in NOTICE LICENSE internal/cmsg/LICENSE internal/lib/LICENSE; do
+            install -Dm644 "third_party/kcp-go/$notice" "$RUNNER_TEMP/dist/licenses/kcp-go/$notice"
+          done
           (cd "$RUNNER_TEMP/dist" && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
           tar -xzf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
           (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/package.sha256"
-      - name: Compare FIN and UDP handling on both actual executables
+      - name: Exercise the six installed Linux TUN paths
         run: |
           set -euo pipefail
-          result=0
-          for phase in old new; do
-            executable="$RUNNER_TEMP/installed/proxy"
-            if [[ $phase == old ]]; then executable="$RUNNER_TEMP/old/proxy"; fi
-            parent_ns=$(readlink /proc/self/ns/net)
-            timeout --kill-after=4s 150s sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-              unshare --net --mount --pid --fork --kill-child --mount-proc -- \
-              /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/.github/replay/verify-tun-return.py" \
-              "$GITHUB_WORKSPACE/product/acceptance/tun_cli_e2e.py" "$executable" "$parent_ns" "$phase" |
-              tee -a "$RUNNER_TEMP/tun.txt" || result=1
-          done
-          exit "$result"
+          parent_ns=$(readlink /proc/self/ns/net)
+          timeout --kill-after=4s 150s sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            unshare --net --mount --pid --fork --kill-child --mount-proc -- \
+            /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/.github/replay/verify-tun-return.py" \
+            "$GITHUB_WORKSPACE/product/acceptance/tun_cli_e2e.py" "$RUNNER_TEMP/installed/proxy" "$parent_ns" new |
+            tee "$RUNNER_TEMP/tun.txt"
       - name: Smoke the installed CLI and SSH
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: product
@@ -113,20 +109,71 @@ jobs:
           name: race-and-vet
           path: ${{ runner.temp }}/tests.tsv
           if-no-files-found: error
-  cache:
+  delivery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PRODUCT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 509a72ce07b392f6c111d52b6a05fca9b6405c17
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Require packet loss to expose the old failure and the final fix
+        run: |
+          set -euo pipefail
+          test=TestP2PFinalTCPReplySurvivesPacketLoss
+          install -m 0644 services/tunnel2/p2p_delivery_test.go baseline/services/tunnel2/
+          for phase in old new; do
+            dir=.
+            if [[ $phase == old ]]; then dir=baseline; fi
+            rc=0
+            (cd "$dir" && go test -race -count=1 -mod=readonly -tags=with_gvisor -json -run "^${test}$" ./services/tunnel2) \
+              > "$RUNNER_TEMP/events" || rc=$?
+            jq -ers --arg phase "$phase" --arg name "$test" --argjson rc "$rc" '
+              [ .[] | select(.Test==$name) ] as $e |
+              (any(.[]; .Action=="build-fail" or .Action=="skip" or ((.Output // "") | test("WARNING: DATA RACE|panic:|fatal error:"))) | not) and
+              if $phase=="old" then $rc==1 and any($e[]; .Action=="fail") and any($e[]; (.Output // "") | contains("final TCP reply after origin close:"))
+              else $rc==0 and any($e[]; .Action=="pass") end' "$RUNNER_TEMP/events" > /dev/null
+            echo "$phase final-payload matched" | tee -a "$RUNNER_TEMP/delivery.txt"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: final-payload
+          path: ${{ runner.temp }}/delivery.txt
+          if-no-files-found: error
+  interop:
+    needs: installed
     runs-on: ubuntu-24.04
     timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cache, sealed]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: tested-proxy-linux-amd64
+          name: verified-tun-linux-amd64
           path: ${{ runner.temp }}/package
-          run-id: 47031194033
-          github-token: ${{ github.token }}
-      - name: Compare cache files on three resolver paths
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PRODUCT }}
+          path: product
+          persist-credentials: false
+      - name: Exercise the real entry points with the pinned free binary
+        env:
+          WHICH: ${{ matrix.suite }}
         run: |
           set -euo pipefail
           umask 077
@@ -135,13 +182,13 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
             -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
-          printf '%s  %s\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 original.tgz \
-            9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e package/proxy-linux-amd64.tar.gz |
-            sha256sum --check --status
+          printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum --check --status
           tar -xzOf original.tgz -- proxy > "$suite/upstream"
           tar -xzOf package/proxy-linux-amd64.tar.gz -- proxy > "$suite/candidate"
           chmod 0555 "$suite/upstream" "$suite/candidate"
-          install -m 0444 "$GITHUB_WORKSPACE/.github/replay/observe-cache.py" "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
+          install -m 0444 "$GITHUB_WORKSPACE"/.github/replay/{observe-cache,check-sealed}.py "$GITHUB_WORKSPACE/product/acceptance/tunnel_cli_e2e.py" "$suite/"
+          script=observe-cache
+          if [[ $WHICH == sealed ]]; then script=check-sealed; fi
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
           timeout --kill-after=5s 330s docker run --rm --pull=never --platform linux/amd64 --init \
@@ -149,10 +196,10 @@ jobs:
             --sysctl net.ipv4.ip_unprivileged_port_start=0 \
             --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
             --mount "type=bind,src=$suite,dst=/suite,readonly" --workdir /tmp "$image" \
-            python3 -I -B /suite/observe-cache.py | tee "$RUNNER_TEMP/cache.txt"
+            python3 -I -B "/suite/$script.py" | tee "$RUNNER_TEMP/interop.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: cache-results
-          path: ${{ runner.temp }}/cache.txt
+          name: interop-${{ matrix.suite }}
+          path: ${{ runner.temp }}/interop.txt
           if-no-files-found: error

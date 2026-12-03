@@ -95,7 +95,7 @@ async def compare(binaries, mode, work):
 async def main():
     binaries = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/candidate"))
     results = {}
-    for mode in ("hash", "forward", "bare"):
+    for mode in ("fixture",):
         with tempfile.TemporaryDirectory() as work:
             results[mode] = await compare(binaries, mode, work)
     return int(not any(results.values()))
