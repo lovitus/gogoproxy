@@ -16,9 +16,11 @@ s = runpy.run_path("/suite/tunnel_cli_e2e.py")
 
 async def main():
     binaries = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/new"))
+    binaries["old"] = s["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/old"))["L"]
     loop = asyncio.get_running_loop()
     lifetimes = {}
     counts = Counter()
+    mismatches = []
     host = "127.0.0.8"
 
     def answer(query):
@@ -49,8 +51,9 @@ async def main():
 
     async def observe(label, binary, expiry):
         roles = {}
-        stages = (1.2, 4.4, 13.4, 49.4)
+        stages = (1.1, 2.7, 5.3, 14, 50)
         questions = {}
+        last = {}
         with tempfile.TemporaryDirectory() as work:
             rule = Path(work, "forward.rules")
             rule.write_text(f"*.rule.life.test direct\n*.explicit.life.test {host}:53\n", encoding="ascii")
@@ -71,6 +74,7 @@ async def main():
                             received, data = await s["dns_exchange"](entry, q, secrets.randbits(16))
                             if data != bytes((192, 0, 2, 1)) or counts[q] != 1:
                                 raise RuntimeError("uncached reply or upstream ownership mismatch")
+                            last[q] = loop.time()
                 started = loop.time()
                 for i, elapsed in enumerate(stages):
                     await asyncio.sleep(max(0, started + elapsed - loop.time()))
@@ -80,6 +84,7 @@ async def main():
                             for cohort in (i, len(stages)):
                                 q = questions[route, ttl, cohort]
                                 before = counts[q]
+                                at = loop.time()
                                 received, data = await s["dns_exchange"](entry, q, secrets.randbits(16))
                                 after = counts[q]
                                 if len(data) != 4 or data[:3] != bytes((192, 0, 2)) or not 1 <= data[3] <= after:
@@ -89,6 +94,11 @@ async def main():
                                     result += "-older-marker"
                                 if received != ttl:
                                     result += f"-wirettl{received}"
+                                expected = "lookup" if at - last[q] >= (expiry or ttl) else "hit"
+                                if result != expected or after - before != int(expected == "lookup"):
+                                    mismatches.append((label, expiry, route, ttl, cohort, elapsed, expected, result))
+                                if label != "old" or expected == "lookup":
+                                    last[q] = at
                                 values.append(result)
                         print(label, "option", expiry, route, f"after={elapsed:g}s", *values, flush=True)
             finally:
@@ -108,6 +118,9 @@ async def main():
                 for expiry in (0, 4):
                     tasks.create_task(observe(label, binary, expiry))
     print("cache probes complete; columns are fresh/rolling per RR TTL 2, 12, 47", flush=True)
+    for mismatch in mismatches:
+        print("mismatch", *mismatch, flush=True)
+    return bool(mismatches)
 
 
-asyncio.run(main())
+raise SystemExit(asyncio.run(main()))

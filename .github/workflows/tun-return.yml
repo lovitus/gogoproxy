@@ -1,52 +1,70 @@
-name: Observe DNS cache lifetimes on the existing packages
+name: Compare installed TTL-derived DNS and documented TLS tunnel routes
 on:
   push:
-    branches: [verify/v152-dec03-dns-lifetime]
+    branches: [verify/v152-dec03-tls-and-cache]
 permissions:
   contents: read
   actions: read
 jobs:
   observe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [cache-lifetime, multi-tls]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 5334a62791fff58b83cb4294c55b6ab588b13dcd
+          ref: 087a5edbbf15758583fcdf3958007b3bd54448be
           path: product
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: candidate-http-dns-linux-amd64
+          name: candidate-idle-linux-amd64
           path: ${{ runner.temp }}/installed
+          run-id: 47088621955
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: matrix.fixture == 'cache-lifetime'
+        with:
+          name: candidate-http-dns-linux-amd64
+          path: ${{ runner.temp }}/old
           run-id: 47081344855
           github-token: ${{ github.token }}
-      - name: Compare expiry without restarting the proxy or rebuilding it
+      - name: Exercise the installed packages on isolated loopback
+        env:
+          FIXTURE: ${{ matrix.fixture }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           mkdir -m 0755 suite
-          printf '%s  installed/proxy-linux-amd64.tar.gz\n' 2520390d7fc5e9cdcb5516ddf1f3a3bbcd5434223ac97b880cb96c023ee4154f | sha256sum -c
+          printf '%s  installed/proxy-linux-amd64.tar.gz\n' 358d97e177c23ce571f9b889c58ac4fe3f46b2c25ce7dfa5d8678425d3039c29 | sha256sum -c
+          if [[ "$FIXTURE" == cache-lifetime ]]; then
+            printf '%s  old/proxy-linux-amd64.tar.gz\n' 2520390d7fc5e9cdcb5516ddf1f3a3bbcd5434223ac97b880cb96c023ee4154f | sha256sum -c
+            tar -xzOf old/proxy-linux-amd64.tar.gz -- proxy > suite/old
+            chmod 0555 suite/old
+          fi
           curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
             -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
           printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
           tar -xzOf original.tgz -- proxy > suite/upstream
           tar -xzOf installed/proxy-linux-amd64.tar.gz -- proxy > suite/new
           chmod 0555 suite/{upstream,new}
-          install -m 0444 "$GITHUB_WORKSPACE/product/acceptance/tunnel_cli_e2e.py" "$GITHUB_WORKSPACE/.github/observe-cache-lifetime.py" suite/
+          install -m 0444 "$GITHUB_WORKSPACE/product/acceptance/tunnel_cli_e2e.py" "$GITHUB_WORKSPACE/.github/observe-$FIXTURE.py" suite/
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
-          timeout --kill-after=4s 100s docker run --rm --pull=never --platform linux/amd64 --init \
+          timeout --kill-after=4s 180s docker run --rm --pull=never --platform linux/amd64 --init \
             --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
             --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B /suite/observe-cache-lifetime.py | tee "$RUNNER_TEMP/cache-lifetime.txt"
+            "$image" python3 -I -B "/suite/observe-$FIXTURE.py" | tee "$RUNNER_TEMP/$FIXTURE.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: cache-lifetime-observations
-          path: ${{ runner.temp }}/cache-lifetime.txt
+          name: installed-${{ matrix.fixture }}
+          path: ${{ runner.temp }}/${{ matrix.fixture }}.txt
           if-no-files-found: error
