@@ -1,0 +1,158 @@
+name: Verify TUN return traffic in the installed v15.2 candidate
+on:
+  push:
+    branches: [verify/v152-dec03-tun-return]
+permissions:
+  contents: read
+  actions: read
+env:
+  PRODUCT: 509a72ce07b392f6c111d52b6a05fca9b6405c17
+jobs:
+  installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PRODUCT }}
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: product/go.mod
+          cache-dependency-path: product/go.sum
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-proxy-linux-amd64
+          path: ${{ runner.temp }}/old
+          run-id: 47031194033
+          github-token: ${{ github.token }}
+      - name: Build and install the candidate package
+        id: install
+        working-directory: product
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/old"
+          printf '%s  proxy-linux-amd64.tar.gz\n' 9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e | sha256sum --check --status
+          mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed"
+          tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/dist/proxy" "$RUNNER_TEMP/old/proxy"
+          cd "$GITHUB_WORKSPACE/product"
+          CGO_ENABLED=0 go build -mod=readonly -tags=with_gvisor -trimpath \
+            -ldflags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY" -o "$RUNNER_TEMP/dist/proxy" .
+          (cd "$RUNNER_TEMP/dist" && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
+          tar -xzf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -C "$RUNNER_TEMP/installed"
+          (cd "$RUNNER_TEMP" && sha256sum proxy-linux-amd64.tar.gz) > "$RUNNER_TEMP/package.sha256"
+      - name: Compare FIN and UDP handling on both actual executables
+        run: |
+          set -euo pipefail
+          result=0
+          for phase in old new; do
+            executable="$RUNNER_TEMP/installed/proxy"
+            if [[ $phase == old ]]; then executable="$RUNNER_TEMP/old/proxy"; fi
+            parent_ns=$(readlink /proc/self/ns/net)
+            timeout --kill-after=4s 150s sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              unshare --net --mount --pid --fork --kill-child --mount-proc -- \
+              /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/.github/replay/verify-tun-return.py" \
+              "$GITHUB_WORKSPACE/product/acceptance/tun_cli_e2e.py" "$executable" "$parent_ns" "$phase" |
+              tee -a "$RUNNER_TEMP/tun.txt" || result=1
+          done
+          exit "$result"
+      - name: Smoke the installed CLI and SSH
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: product
+        run: |
+          set -euo pipefail
+          python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed"
+          python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy"
+          echo 'installed-cli-and-ssh pass' >> "$RUNNER_TEMP/tun.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: installed-tun-results
+          path: |
+            ${{ runner.temp }}/tun.txt
+            ${{ runner.temp }}/package.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ success() }}
+        with:
+          name: verified-tun-linux-amd64
+          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
+          if-no-files-found: error
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PRODUCT }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Run all race tests
+        run: |
+          set -euo pipefail
+          rc=0
+          go test -race -mod=readonly -count=1 -json -tags=with_gvisor ./... > "$RUNNER_TEMP/events" || rc=$?
+          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
+            select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] |
+            @tsv' "$RUNNER_TEMP/events" > "$RUNNER_TEMP/tests.tsv"
+          if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/events"; then echo data-race >> "$RUNNER_TEMP/tests.tsv"; fi
+          exit "$rc"
+      - name: Vet the product
+        if: ${{ !cancelled() }}
+        run: go vet -mod=readonly -tags=with_gvisor ./... && echo 'vet pass' >> "$RUNNER_TEMP/tests.tsv"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: race-and-vet
+          path: ${{ runner.temp }}/tests.tsv
+          if-no-files-found: error
+  cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-proxy-linux-amd64
+          path: ${{ runner.temp }}/package
+          run-id: 47031194033
+          github-token: ${{ github.token }}
+      - name: Compare cache files on three resolver paths
+        run: |
+          set -euo pipefail
+          umask 077
+          suite="$RUNNER_TEMP/suite"
+          mkdir -m 0755 "$suite"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+            -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+          printf '%s  %s\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 original.tgz \
+            9c2be430f5ba12640e1113d71704d987747fe450832da8c7a6ce338187d1394e package/proxy-linux-amd64.tar.gz |
+            sha256sum --check --status
+          tar -xzOf original.tgz -- proxy > "$suite/upstream"
+          tar -xzOf package/proxy-linux-amd64.tar.gz -- proxy > "$suite/candidate"
+          chmod 0555 "$suite/upstream" "$suite/candidate"
+          install -m 0444 "$GITHUB_WORKSPACE/.github/replay/observe-cache.py" "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$suite/"
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          docker pull --quiet --platform linux/amd64 "$image"
+          timeout --kill-after=5s 330s docker run --rm --pull=never --platform linux/amd64 --init \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$suite,dst=/suite,readonly" --workdir /tmp "$image" \
+            python3 -I -B /suite/observe-cache.py | tee "$RUNNER_TEMP/cache.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: cache-results
+          path: ${{ runner.temp }}/cache.txt
+          if-no-files-found: error
