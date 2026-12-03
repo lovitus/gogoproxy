@@ -1,4 +1,4 @@
-"""Observe exact-rule empty answers and denied credentials at real DNS sockets."""
+"""Verify exact-rule fallback without copying the vendor's authentication bypass."""
 
 import asyncio
 from collections import Counter
@@ -85,8 +85,27 @@ async def main():
                 print(label, proto, mode, policy, outcome, "live=" + healthy, "early-direct=" + str(bypass_before),
                       *(f"{src}-{transport}-{typ}:{n}" for (src, transport, typ), n in sorted(traffic.items())), flush=True)
                 replies[label, proto, mode, policy] = outcome, traffic
-                if healthy != "owned-listener-live" or bypass_before or (policy == "denied" and traffic):
+                vendor_bypass = label == "U" and policy == "denied" and mode != "proxy"
+                expected = "no-datagram-in-5s"
+                expected_traffic = {}
+                if policy != "denied":
+                    expected_traffic[8, "tcp", 1] = 1
+                if policy == "empty" or vendor_bypass:
+                    if mode == "direct":
+                        expected = "answer-192.0.2.8"
+                        expected_traffic[8, "udp", 1] = 1
+                    elif mode == "system":
+                        expected = "answer-192.0.2.7"
+                        expected_traffic.update({(7, "udp", 1): 1, (7, "udp", 28): 1})
+                    else:
+                        expected = "zero-byte-datagram"
+                        expected_traffic[8, "tcp", 1] = 2
+                if vendor_bypass:
+                    print("KNOWN-VENDOR-SECURITY-DEVIATION", proto, mode, "denied-exact-rule-fallback", flush=True)
+                if (healthy != "owned-listener-live" or bypass_before != vendor_bypass
+                        or outcome != expected or traffic != expected_traffic):
                     failed.append((label, proto, mode, policy))
+                    print("FAIL", label, proto, mode, policy, "expected", expected, expected_traffic, flush=True)
             finally:
                 await s["finish"](roles)
 
@@ -111,7 +130,7 @@ async def main():
                                     tasks.create_task(scenario(binary, label, proto, mode, policy, parent, credential))
             finally:
                 await s["finish"](parents)
-    print("observations", len(replies), "invariant-failures", len(failed), flush=True)
+    print("observations", len(replies), "contract-failures", len(failed), flush=True)
     return bool(failed or len(replies) != 36)
 
 
