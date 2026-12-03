@@ -1,12 +1,12 @@
-name: Verify HTTP DNS recovery on the installed candidate
+name: Verify cache renewal and installed DNS compatibility
 on:
   push:
-    branches: [verify/v152-dec03-dns-receipts]
+    branches: [verify/v152-dec03-dns-idle]
 permissions:
   contents: read
   actions: read
 env:
-  PRODUCT: 5334a62791fff58b83cb4294c55b6ab588b13dcd
+  PRODUCT: 087a5edbbf15758583fcdf3958007b3bd54448be
 jobs:
   installed:
     runs-on: ubuntu-24.04
@@ -19,18 +19,24 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: verifier
+          sparse-checkout: .github/check-cache-idle.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: verified-tun-linux-amd64
+          name: candidate-http-dns-linux-amd64
           path: ${{ runner.temp }}/baseline
-          run-id: 47073031302
+          run-id: 47081344855
           github-token: ${{ github.token }}
       - name: Install the old package and build the candidate once
         id: package
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/baseline"
-          printf '%s  proxy-linux-amd64.tar.gz\n' 83013db70911bdd75b978c23854efc6d28d396b09d9b4bcb4f4e5dba2b2cb86d | sha256sum -c
+          printf '%s  proxy-linux-amd64.tar.gz\n' 2520390d7fc5e9cdcb5516ddf1f3a3bbcd5434223ac97b880cb96c023ee4154f | sha256sum -c
           mkdir "$RUNNER_TEMP/dist" "$RUNNER_TEMP/installed" "$RUNNER_TEMP/suite" "$RUNNER_TEMP/results"
           tar -xzf proxy-linux-amd64.tar.gz -C "$RUNNER_TEMP/dist"
           install -m 0555 "$RUNNER_TEMP/dist/proxy" "$RUNNER_TEMP/suite/old"
@@ -43,10 +49,10 @@ jobs:
           install -m 0555 "$RUNNER_TEMP/installed/proxy" "$RUNNER_TEMP/suite/new"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: candidate-http-dns-linux-amd64
+          name: candidate-idle-linux-amd64
           path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
           if-no-files-found: error
-      - name: Compare a recovering and a permanently missing alias over one CONNECT
+      - name: Require the previous package alone to expire the active entry early
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -55,38 +61,14 @@ jobs:
           printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
           tar -xzOf original.tgz -- proxy > suite/upstream
           chmod 0555 suite/upstream
-          install -m 0444 "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" suite/
+          install -m 0444 "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$GITHUB_WORKSPACE/verifier/.github/check-cache-idle.py" suite/
           image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
           docker pull --quiet --platform linux/amd64 "$image"
           timeout --kill-after=4s 150s docker run --rm -i --pull=never --platform linux/amd64 --init \
             --network none --dns 127.0.0.7 --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --sysctl net.ipv4.ip_unprivileged_port_start=0 --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' \
             --pids-limit 256 --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp \
-            "$image" python3 -I -B - <<'PY' | tee results/cname.txt
-          import asyncio
-          import runpy
-          import tempfile
-          from types import SimpleNamespace
-
-          suite = runpy.run_path("/suite/tunnel_cli_e2e.py")
-          async def main():
-              paths = suite["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/new"))
-              old = suite["preflight"](SimpleNamespace(upstream="/suite/upstream", candidate="/suite/old"))
-              outcomes = {}
-              for label, binary in (("U", paths["U"]), ("old", old["L"]), ("L", paths["L"])):
-                  with tempfile.TemporaryDirectory() as work:
-                      outcomes[label] = await suite["dns_suite"]({label: binary}, work, http_retry_only=True)
-              return outcomes != {"U": 0, "old": 1, "L": 0}
-          raise SystemExit(asyncio.run(main()))
-          PY
-          for profile in recovered missing; do
-            grep -Fxq "stage=dns.http-cname-retry.$profile.old result=FAIL criterion=cold-alias-only-one-lookup-then-http-502" results/cname.txt
-            expected=second-lookup-and-origin-reply
-            if [[ $profile == missing ]]; then expected=second-lookup-then-eof-without-origin; fi
-            for role in U L; do
-              grep -Fxq "stage=dns.http-cname-retry.$profile.$role result=PASS criterion=$expected" results/cname.txt
-            done
-          done
+            "$image" python3 -I -B /suite/check-cache-idle.py | tee results/idle.txt
       - name: Smoke the installed CLI and SSH
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
@@ -109,6 +91,60 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
-          name: installed-cname-results
+          name: installed-cache-results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PRODUCT }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5334a62791fff58b83cb4294c55b6ab588b13dcd
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Reproduce the original restart failure with the candidate test
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          name=TestDNSCacheHitSurvivesRestartAndPreservesOtherWriter
+          install -m 0644 services/dns/cache_restart_test.go baseline/services/dns/
+          rc=0
+          (cd baseline && go test -race -mod=readonly -tags=with_gvisor -count=1 -json -run "^${name}$" ./services/dns) \
+            > "$RUNNER_TEMP/old.json" || rc=$?
+          test "$rc" = 1
+          jq -es --arg name "$name" 'any(.[]; .Test==$name and .Action=="fail") and
+            any(.[]; .Test==$name and ((.Output // "")|contains("restarted hot lookup contacted the upstream"))) and
+            (any(.[]; .Action=="build-fail" or .Action=="skip" or ((.Output // "")|test("panic:|fatal error:|WARNING: DATA RACE"))) | not)' \
+            "$RUNNER_TEMP/old.json" > /dev/null
+          echo 'old restart lost renewed record' > "$RUNNER_TEMP/results/restart.txt"
+      - name: Run the full race suite and require the restart regression to pass
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          rc=0
+          go test -race -mod=readonly -tags=with_gvisor -count=1 -json ./... > "$RUNNER_TEMP/events" || rc=$?
+          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
+            select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] | @tsv' \
+            "$RUNNER_TEMP/events" > "$RUNNER_TEMP/results/tests.tsv"
+          if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/events"; then echo data-race >> "$RUNNER_TEMP/results/tests.tsv"; fi
+          jq -es 'any(.[]; .Test=="TestDNSCacheHitSurvivesRestartAndPreservesOtherWriter" and .Action=="pass")' \
+            "$RUNNER_TEMP/events" > /dev/null
+          echo 'new restart retained hot entry and independent writer; authenticated entry expired' >> "$RUNNER_TEMP/results/restart.txt"
+          exit "$rc"
+      - name: Vet the candidate
+        if: ${{ !cancelled() }}
+        run: go vet -mod=readonly -tags=with_gvisor ./... && echo 'vet pass' >> "$RUNNER_TEMP/results/tests.tsv"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: race-and-restart
           path: ${{ runner.temp }}/results
           if-no-files-found: error
