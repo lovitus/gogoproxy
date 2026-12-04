@@ -1,5 +1,32 @@
 # Disposable Vendor Panel Acceptance
 
+## Current UDP Observation
+
+The `codex/verify-v152-dec04-panel-udp` continuation runs only the Free panel
+with `PANEL_PROTOCOL=udp`. The manual's sections 4.7 and 4.10 require UDP
+routes and external-server mapping accounting. TCP and Cluster observations
+remain at run `47252577358`; this run does not repeat them.
+
+The same actual UI flow creates two UDP mappings and verifies their saved
+protocol. The existing `udp_exchange("udp-sources")` exercises two independent
+senders for two rounds and sends responses in reverse arrival order. Each
+mapping carries 5,132 payload bytes in each original/candidate observation.
+The observer verifies that the original client owns the socket seen at the
+origin, the external server owns the ingress socket, and both are connected
+to the panel's owned bridge. A wildcard bridge bind is legitimate and does
+not waive socket ownership checks. Both external servers stop before their
+counter snapshots; original UDP idle expiry is not used as the flush barrier.
+
+Wrong reply destination, payload loss or duplication observed within the
+receive windows, TCP-only ingress, idle-map charging, missing attribution
+and late unaccounted increments fail the existing business gates. The final
+receive window does not prove absence of all later duplicate datagrams.
+Snapshot pairs are recorded in encrypted evidence.
+The no-ID negative configuration remains separate from any claim of product
+regression red/green. No production change or candidate rebuild is included.
+
+## Baseline Method
+
 This temporary hosted-only verifier uses Free v5.3, Cluster v2.3 and the
 previously built candidate `34d14eb`. It does not change production code or
 the permanent CI gates. All applications run unprivileged with read-only

@@ -1,7 +1,7 @@
-name: Verify UI-created panel mappings and official controller authorization
+name: Verify UI-created UDP mappings and per-mapping accounting
 on:
   push:
-    branches: [codex/verify-v152-dec04-panel-flow]
+    branches: [codex/verify-v152-dec04-panel-udp]
 permissions:
   contents: read
   actions: read
@@ -12,9 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        application: [free-login, cluster-network]
+        application: [free-login]
     env:
       APPLICATION: ${{ matrix.application }}
+      PANEL_PROTOCOL: udp
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -116,13 +117,13 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
             --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=512m,mode=1777' --shm-size=256m --pids-limit 512 --memory=2g --cpus=2 \
             --tmpfs "/etc/gpa:rw,nosuid,nodev,size=32m,mode=0700,uid=$(id -u),gid=$(id -g)" \
-            --env HOME=/tmp --env APPLICATION="$APPLICATION" \
+            --env HOME=/tmp --env APPLICATION="$APPLICATION" --env PANEL_PROTOCOL="$PANEL_PROTOCOL" \
             --mount "type=bind,src=$RUNNER_TEMP/bin,dst=/suite,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/raw,dst=/evidence" --workdir /tmp \
             "$IMAGE" python3 -I -B "${script[@]}" \
             > "$RUNNER_TEMP/raw/container-output.txt" 2> "$RUNNER_TEMP/raw/container-error.txt" || rc=$?
           if [[ "$APPLICATION" == free-login && -f "$RUNNER_TEMP/raw/verdict.json" ]]; then
-            jq -c '{application,authenticated,authenticated_request,protected_view,anonymous_rejected,normal_captcha_login,ui_created_mappings,mapping_readback,unmapped_transfer_succeeded,unmapped_accounting_rejected,reference_deltas,candidate_deltas,idle_mapping_unchanged,accounting_matches_release,total_mapping_accounting_exact,mapping_stage,stage,error}' \
+            jq -c '{application,authenticated,authenticated_request,protected_view,anonymous_rejected,normal_captcha_login,mapping_protocol,ui_created_mappings,mapping_readback,unmapped_transfer_succeeded,unmapped_accounting_rejected,reference_deltas,candidate_deltas,idle_mapping_unchanged,accounting_matches_release,total_mapping_accounting_exact,udp_sources_per_mapping,udp_rounds_per_source,udp_reverse_replies_verified,mapping_stage,stage,error}' \
               "$RUNNER_TEMP/raw/verdict.json" > "$RUNNER_TEMP/results/summary.jsonl"
           elif [[ "$APPLICATION" == cluster-network && -f "$RUNNER_TEMP/raw/cluster-v23/verdict.json" ]]; then
             jq -c '{application,started,http_status,controller_ready,exit_code,final_exit_code,network_interfaces,config_file_count,error}' \

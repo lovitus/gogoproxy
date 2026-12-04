@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack, closing
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from panel_cli_e2e import TRANSFER_SIZES, counters, find_panel_db, transfer
-from tunnel_cli_e2e import CheckFailed, finish, owned_sockets, preflight, spawn
+from tunnel_cli_e2e import CheckFailed, REPLY_SIZE, REQUEST_SIZE, finish, owned_sockets, preflight, spawn, udp_exchange
 
 
 ROOT = "http://127.0.0.1:32080"
@@ -58,6 +59,12 @@ async def action(page, operation, kind, capture, name, row=None):
 
 async def exercise(page, structure, config, process, work, result, capture):
     binaries = preflight(SimpleNamespace(upstream="/suite/upstream", candidate="/suite/new"))
+    protocol = os.environ.get("PANEL_PROTOCOL", "tcp")
+    if protocol not in ("tcp", "udp"):
+        raise CheckFailed("unsupported-panel-mapping-protocol")
+    result["mapping_protocol"] = protocol
+    socket_type = socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM
+    udp_payload_bytes = 2 * sum(REQUEST_SIZE + REPLY_SIZE + 2 * i for i in range(2))
     links = [link["href"] for link in structure["links"]
              if urlsplit(link["href"]).path == "/service/list" and
              parse_qs(urlsplit(link["href"]).query).get("type") == ["server"] and
@@ -67,18 +74,19 @@ async def exercise(page, structure, config, process, work, result, capture):
     listing = ROOT + links[0]
     children = {}
     with ExitStack() as sockets:
-        def reserve():
-            sock = sockets.enter_context(socket.socket())
+        def reserve(kind=socket.SOCK_STREAM):
+            sock = sockets.enter_context(socket.socket(type=kind))
             sock.bind(("127.0.0.1", 0))
             return sock
 
         bridge_guard = reserve()
         bridge_port = bridge_guard.getsockname()[1]
-        guards = [reserve(), reserve()]
+        guards = [reserve(socket_type), reserve(socket_type)]
         entries = [guard.getsockname()[1] for guard in guards]
-        origins = [reserve(), reserve()]
+        origins = [reserve(socket_type), reserve(socket_type)]
         for origin in origins:
-            origin.listen(2)
+            if protocol == "tcp":
+                origin.listen(2)
             origin.setblocking(False)
         client_key = secrets.token_hex(12)
         ids = []
@@ -109,7 +117,7 @@ async def exercise(page, structure, config, process, work, result, capture):
                       "args_client_key": client_key, "comment": marker}
             for name, value in fields.items():
                 await page.locator(f'[name="{name}"]').fill(value)
-            await page.locator('[name="args_protocol"]').select_option("tcp")
+            await page.locator('[name="args_protocol"]').select_option(protocol)
             await switch(page, "auto_start", False)
             guards[index].close()
             await submit(page, "save", "server", f"mapping-{index}-save")
@@ -129,7 +137,7 @@ async def exercise(page, structure, config, process, work, result, capture):
             for name, value in fields.items():
                 if await page.locator(f'[name="{name}"]').input_value() != value:
                     raise CheckFailed("mapping-form-readback-mismatch")
-            if await page.locator('[name="args_protocol"]').input_value() != "tcp":
+            if await page.locator('[name="args_protocol"]').input_value() != protocol:
                 raise CheckFailed("mapping-protocol-readback-mismatch")
         if len(set(ids)) != 2:
             raise CheckFailed("mapping-ids-not-distinct")
@@ -155,7 +163,7 @@ async def exercise(page, structure, config, process, work, result, capture):
             for index, entry in enumerate(entries if with_id else entries[:1]):
                 args = ["server", "-T", "tcp", "-P", f"127.0.0.1:{bridge_port}",
                         "--k", client_key, "-r",
-                        f"tcp://127.0.0.1:{entry}@127.0.0.1:{origins[index].getsockname()[1]}"]
+                        f"{protocol}://127.0.0.1:{entry}@127.0.0.1:{origins[index].getsockname()[1]}"]
                 if with_id:
                     args += ["--server-id", str(ids[index])]
                 await spawn(children, f"server-{index}", binaries[label], args, work)
@@ -166,13 +174,36 @@ async def exercise(page, structure, config, process, work, result, capture):
                        for f in owned_sockets(process.pid, "tcp")):
                 raise CheckFailed("ui-configured-bridge-not-listening")
             for index, entry in enumerate(entries if with_id else entries[:1]):
-                if not any(f.local_port == entry and f.state == "0A"
-                           for f in owned_sockets(children[f"server-{index}"].pid, "tcp")):
+                if not any(f.local_port == entry and f.state == ("07" if protocol == "udp" else "0A")
+                           for f in owned_sockets(children[f"server-{index}"].pid, protocol)):
                     raise CheckFailed("external-server-not-listening")
 
         async def send(index):
             roles = {"bridge": process, "client": children["client"], "server": children[f"server-{index}"]}
-            await transfer(roles, entries[index], origins[index], bridge_port, TRANSFER_SIZES[index])
+            if protocol == "tcp":
+                await transfer(roles, entries[index], origins[index], bridge_port, TRANSFER_SIZES[index])
+                return
+
+            def verify_target(peer):
+                target_port = origins[index].getsockname()[1]
+                if peer[0] != "127.0.0.1" or not any(
+                        f.local_port == peer[1] and f.remote_port in (0, target_port)
+                        for f in owned_sockets(roles["client"].pid, "udp")):
+                    raise CheckFailed("panel-udp-origin-client-process")
+                if not any(f.local_port == entries[index] and f.state == "07"
+                           for f in owned_sockets(roles["server"].pid, "udp")):
+                    raise CheckFailed("panel-udp-entry-server-process")
+                # Free's bridge binds a wildcard address. Match its real owned
+                # peers, without requiring a loopback-only listening address.
+                panel_peers = {f.remote_port for f in owned_sockets(process.pid, "tcp")
+                               if f.local_port == bridge_port and f.state == "01"}
+                for role in ("server", "client"):
+                    if not any(f.local_port in panel_peers and f.remote_port == bridge_port and f.state == "01"
+                               for f in owned_sockets(roles[role].pid, "tcp")):
+                        raise CheckFailed("panel-udp-bridge-peer-process")
+
+            await udp_exchange("udp-sources", origins[index], ("127.0.0.1", entries[index]),
+                               ("127.0.0.1", bridge_port), roles, verify_target=verify_target)
 
         async def stop_servers():
             servers = {name: child for name, child in children.items() if name.startswith("server-")}
@@ -195,6 +226,7 @@ async def exercise(page, structure, config, process, work, result, capture):
             result["unmapped_accounting_rejected"] = True
 
             measurements = {}
+            observations = []
             for label in ("U", "L"):
                 result["mapping_stage"] = f"external-server-{label}"
                 await start_servers(label, True)
@@ -210,10 +242,14 @@ async def exercise(page, structure, config, process, work, result, capture):
                         if process.poll() is not None:
                             raise CheckFailed("panel-exited-before-accounting")
                         after = counters(database, ids)
+                        observations.append({"binary": label, "mapping": index + 1,
+                                             "wait_seconds": delay, "before": before, "after": after})
+                        (OUTPUT / "accounting-observations.json").write_text(json.dumps(observations))
                         if after[1 - index] != before[1 - index]:
                             raise CheckFailed("panel-charged-idle-mapping")
                         delta = after[index] - before[index]
-                        if delta < min(TRANSFER_SIZES[index]):
+                        minimum = udp_payload_bytes if protocol == "udp" else min(TRANSFER_SIZES[index])
+                        if delta < minimum:
                             raise CheckFailed("panel-active-mapping-did-not-accrue-transfer")
                         if previous is not None and previous != delta:
                             raise CheckFailed("panel-mapping-counter-not-settled")
@@ -232,6 +268,10 @@ async def exercise(page, structure, config, process, work, result, capture):
             result["idle_mapping_unchanged"] = True
             result["accounting_matches_release"] = True
             result["total_mapping_accounting_exact"] = True
+            if protocol == "udp":
+                result["udp_sources_per_mapping"] = 2
+                result["udp_rounds_per_source"] = 2
+                result["udp_reverse_replies_verified"] = True
             await page.goto(listing, wait_until="networkidle")
             await capture(page, "mappings-after-transfer")
             if await page.locator('a[href^="/service/edit?type=server&"]').count() != 2:
