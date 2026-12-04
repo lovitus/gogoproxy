@@ -1,13 +1,14 @@
-name: Provision actual panel login and controller prerequisites
+name: Verify UI-created panel mappings and official controller authorization
 on:
   push:
-    branches: [verify/v152-dec04-login]
+    branches: [codex/verify-v152-dec04-panel-flow]
 permissions:
   contents: read
+  actions: read
 jobs:
   provision:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +19,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: matrix.application == 'free-login'
+        with:
+          name: candidate-connect-order-linux-amd64
+          path: ${{ runner.temp }}/candidate
+          run-id: 47110184717
+          github-token: ${{ github.token }}
       - name: Prepare verified vendor application and tools
         run: |
           set -euo pipefail
@@ -31,6 +39,17 @@ jobs:
             image=goproxy-panel-browser:verification
             docker build --platform linux/amd64 -t "$image" -f .github/panel-browser.Dockerfile .github \
               > "$RUNNER_TEMP/raw/tool-build.log" 2>&1
+            cd "$RUNNER_TEMP"
+            printf '%s  candidate/proxy-linux-amd64.tar.gz\n' fd39623f9f074efa0b95e88985607e06d9fcdc769c2866a6ef9244b2890c7ecd | sha256sum -c
+            tar -xzOf candidate/proxy-linux-amd64.tar.gz proxy > bin/new
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+              -o original.tgz https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+            printf '%s  original.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
+            tar -xzOf original.tgz proxy > bin/upstream
+            chmod 0555 bin/new bin/upstream
+            install -m 0444 "$GITHUB_WORKSPACE/acceptance/panel_cli_e2e.py" \
+              "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" "$GITHUB_WORKSPACE/.github/panel_mapping.py" bin/
+            cd "$GITHUB_WORKSPACE"
           else
             url=https://github.com/snail007/proxy-admin-cluster/releases/download/v2.3/proxy-admin_linux-amd64.tar.gz
             archive=747ae1ca5206c7ace5595c5e825a08c3738b6a83f39e4f8e620c0afc2ac3c2ef
@@ -49,29 +68,53 @@ jobs:
           chmod 0555 "bin/$name"
           install -m 0444 "$GITHUB_WORKSPACE/.github/observe-panel-bootstrap.py" bin/
           install -m 0444 "$GITHUB_WORKSPACE/.github/observe-panel-login.py" bin/
-      - name: Exercise a disposable internal network without external access
+      - name: Exercise normal browser mappings or narrowly scoped authorization
         run: |
           set -euo pipefail
+          umask 077
           network="goproxy-$GITHUB_RUN_ID-$APPLICATION"
+          chain="GPA$GITHUB_RUN_ID"
           cidfile="$RUNNER_TEMP/container.cid"
+          subnet=""
           cleanup() {
             if [[ -s "$cidfile" ]]; then
               id=$(cat "$cidfile")
               [[ "$id" =~ ^[0-9a-f]{64}$ ]] && docker rm -f "$id" >/dev/null 2>&1 || true
             fi
-            docker network rm "$network" >/dev/null 2>&1
+            if [[ -n "$subnet" ]]; then
+              sudo iptables -D DOCKER-USER -s "$subnet" -j "$chain" 2>/dev/null || true
+              sudo iptables -D INPUT -s "$subnet" -j DROP 2>/dev/null || true
+              sudo iptables -F "$chain" 2>/dev/null || true
+              sudo iptables -X "$chain" 2>/dev/null || true
+              docker network rm "$network" >/dev/null 2>&1
+            fi
           }
           trap cleanup EXIT
-          docker network create --internal "$network" >/dev/null
+          network_args=(--network none --dns 127.0.0.1)
           script=(/suite/observe-panel-bootstrap.py /evidence cluster-v23)
           if [[ "$APPLICATION" == free-login ]]; then
             script=(/suite/observe-panel-login.py)
+          else
+            docker network create "$network" >/dev/null
+            subnet=$(docker network inspect "$network" --format '{{(index .IPAM.Config 0).Subnet}}')
+            sudo iptables -N "$chain"
+            sudo iptables -A "$chain" -j DROP
+            sudo iptables -I DOCKER-USER 1 -s "$subnet" -j "$chain"
+            sudo iptables -I INPUT 1 -s "$subnet" -j DROP
+            host=lic00.goproxyauth.com
+            timeout 25s getent ahostsv4 "$host" | awk '{print $1}' | sort -u > "$RUNNER_TEMP/raw/authorization-addresses.txt"
+            python3 -c 'import ipaddress,sys; addresses=open(sys.argv[1]).read().split(); assert addresses and all(ipaddress.ip_address(x).version==4 and ipaddress.ip_address(x).is_global for x in addresses)' \
+              "$RUNNER_TEMP/raw/authorization-addresses.txt"
+            network_args=(--network "$network" --dns 127.0.0.1)
+            address=$(head -n 1 "$RUNNER_TEMP/raw/authorization-addresses.txt")
+            network_args+=(--add-host "$host:$address")
+            sudo iptables -I "$chain" 1 -d "$address" -p tcp --dport 443 -j ACCEPT
           fi
           rc=0
-          timeout --kill-after=5s 300s docker run --rm --pull=never --platform linux/amd64 --init \
-            --cidfile "$cidfile" --network "$network" --dns 127.0.0.1 \
+          timeout --kill-after=5s 590s docker run --rm --pull=never --platform linux/amd64 --init \
+            --cidfile "$cidfile" "${network_args[@]}" \
             --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
-            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=512m,mode=1777' --shm-size=256m --pids-limit 512 \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=512m,mode=1777' --shm-size=256m --pids-limit 512 --memory=2g --cpus=2 \
             --tmpfs "/etc/gpa:rw,nosuid,nodev,size=32m,mode=0700,uid=$(id -u),gid=$(id -g)" \
             --env HOME=/tmp --env APPLICATION="$APPLICATION" \
             --mount "type=bind,src=$RUNNER_TEMP/bin,dst=/suite,readonly" \
@@ -79,11 +122,14 @@ jobs:
             "$IMAGE" python3 -I -B "${script[@]}" \
             > "$RUNNER_TEMP/raw/container-output.txt" 2> "$RUNNER_TEMP/raw/container-error.txt" || rc=$?
           if [[ "$APPLICATION" == free-login && -f "$RUNNER_TEMP/raw/verdict.json" ]]; then
-            jq -c '{application,authenticated,authenticated_request,protected_view,anonymous_rejected,normal_captcha_login,management_views,creation_forms,stage,error}' \
+            jq -c '{application,authenticated,authenticated_request,protected_view,anonymous_rejected,normal_captcha_login,ui_created_mappings,mapping_readback,unmapped_transfer_succeeded,unmapped_accounting_rejected,reference_deltas,candidate_deltas,idle_mapping_unchanged,accounting_matches_release,total_mapping_accounting_exact,mapping_stage,stage,error}' \
               "$RUNNER_TEMP/raw/verdict.json" > "$RUNNER_TEMP/results/summary.jsonl"
           elif [[ "$APPLICATION" == cluster-network && -f "$RUNNER_TEMP/raw/cluster-v23/verdict.json" ]]; then
-            jq -c '{application,started,http_status,exit_code,final_exit_code,network_interfaces,config_file_count,error}' \
+            jq -c '{application,started,http_status,controller_ready,exit_code,final_exit_code,network_interfaces,config_file_count,error}' \
               "$RUNNER_TEMP/raw/cluster-v23/verdict.json" > "$RUNNER_TEMP/results/summary.jsonl"
+          fi
+          if [[ -n "$subnet" ]]; then
+            sudo iptables -L "$chain" -n -v -x | tee "$RUNNER_TEMP/raw/authorization-firewall.txt" >/dev/null
           fi
           cleanup || rc=1
           trap - EXIT

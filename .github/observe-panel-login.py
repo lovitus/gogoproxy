@@ -7,14 +7,19 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import traceback
 from urllib.parse import urljoin, urlsplit
 
 import ddddocr
 from playwright.async_api import async_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from panel_mapping import exercise
 
 
 ROOT = "http://127.0.0.1:32080"
@@ -68,7 +73,7 @@ async def inspect():
                                            env={**os.environ, "GPA_CFG_DIR": str(config)},
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                            start_new_session=True)
-                for delay in (30, 60):
+                for delay in (30,):
                     await asyncio.sleep(delay)
                     if process.poll() is not None:
                         raise RuntimeError("panel-exited")
@@ -143,38 +148,16 @@ async def inspect():
                         finally:
                             await anonymous.close()
 
-                        stage = "management-surfaces"
-                        queue = []
-                        for link in structure["links"]:
-                            parsed = urlsplit(link["href"] or "")
-                            if not parsed.scheme and not parsed.netloc and parsed.path.startswith("/"):
-                                if parsed.path.rstrip("/").endswith("/index") and any(word in parsed.path for word in ("server", "bridge", "service")):
-                                    if link["href"] not in queue:
-                                        queue.append(link["href"])
-                        observed = []
-                        creation_forms = 0
-                        for index, href in enumerate(queue[:8]):
-                            await page.goto(ROOT + href, wait_until="domcontentloaded")
-                            view = await capture(page, f"management-{index}")
-                            observed.append(href)
-                            additions = []
-                            for link in view["links"]:
-                                parsed = urlsplit(link["href"] or "")
-                                if not parsed.scheme and not parsed.netloc and parsed.path.startswith("/") and parsed.path.rstrip("/").endswith(("/add", "/edit")):
-                                    if link["href"] not in additions:
-                                        additions.append(link["href"])
-                            for form_index, target in enumerate(additions[:3]):
-                                await page.goto(ROOT + target, wait_until="domcontentloaded")
-                                form = await capture(page, f"management-{index}-form-{form_index}")
-                                if urlsplit(target).path.rstrip("/").endswith("/add") and any(f["fields"] for f in form["forms"]):
-                                    creation_forms += 1
-                        result["management_views"] = len(observed)
-                        result["creation_forms"] = creation_forms
-                        (OUTPUT / "management-paths.json").write_text(json.dumps(observed))
+                        stage = "mapping-workflow"
+                        await exercise(page, structure, config, process, work, result, capture)
                         await context.storage_state(path=str(OUTPUT / "real-session.json"))
-                        if not observed or not creation_forms:
-                            raise RuntimeError("mapping-creation-surface-not-observed")
                         stage = "complete"
+                    except Exception:
+                        try:
+                            await capture(page, "failure")
+                        except Exception:
+                            pass
+                        raise
                     finally:
                         await context.close()
                         await browser.close()
@@ -192,6 +175,11 @@ async def inspect():
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     await asyncio.to_thread(process.wait, timeout=5)
+            for path in config.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    target = OUTPUT / "panel-config" / path.relative_to(config)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, target)
     result["stage"] = stage
     versions = Path("/python-versions.txt")
     if versions.is_file():

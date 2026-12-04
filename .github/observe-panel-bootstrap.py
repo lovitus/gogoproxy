@@ -1,4 +1,4 @@
-"""Inspect fresh, unmodified vendor applications inside an offline namespace."""
+"""Inspect fresh, unmodified vendor applications inside a restricted namespace."""
 
 from contextlib import closing
 import hashlib
@@ -125,8 +125,10 @@ def observe(name, executable, output):
                     target.write_text(json.dumps(schema))
             (destination / "config-paths.json").write_text(json.dumps(paths))
             verdict["config_file_count"] = len(paths)
+    verdict["controller_ready"] = verdict.get("http_status") == 200
     (destination / "verdict.json").write_text(json.dumps(verdict, sort_keys=True))
     print(json.dumps(verdict, sort_keys=True), flush=True)
+    return verdict["controller_ready"]
 
 
 if __name__ == "__main__":
@@ -137,5 +139,5 @@ if __name__ == "__main__":
         applications = tuple(pair for pair in applications if pair[0] == sys.argv[2])
         if not applications:
             raise SystemExit("unknown application")
-    for label, binary in applications:
-        observe(label, binary, destination)
+    outcomes = [observe(label, binary, destination) for label, binary in applications]
+    raise SystemExit(0 if all(outcomes) else 1)
