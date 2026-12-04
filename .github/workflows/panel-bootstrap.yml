@@ -1,0 +1,59 @@
+name: Inspect disposable official panel initialization
+on:
+  push:
+    branches: [verify/v152-dec04-bootstrap]
+permissions:
+  contents: read
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare pinned official applications
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/bin" "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+            -o "$RUNNER_TEMP/free.tar.gz" https://github.com/snail007/proxy_admin_free/releases/download/v5.3/proxy-admin_linux-amd64.tar.gz
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+            -o "$RUNNER_TEMP/cluster.tar.gz" https://github.com/snail007/proxy-admin-cluster/releases/download/v2.3/proxy-admin_linux-amd64.tar.gz
+          cd "$RUNNER_TEMP"
+          printf '%s  free.tar.gz\n' 1476feb3f33c87b4ea1ad8f4edc7cb5004559c48453c9f4ec6d7280438ad4537 | sha256sum -c
+          printf '%s  cluster.tar.gz\n' 747ae1ca5206c7ace5595c5e825a08c3738b6a83f39e4f8e620c0afc2ac3c2ef | sha256sum -c
+          tar -xzOf free.tar.gz proxy-admin > bin/free-panel
+          tar -xzOf cluster.tar.gz proxy-admin > bin/cluster-panel
+          printf '%s  bin/free-panel\n' 5b14afe201c0d21f47eac0f9786f6a84c42066a2d6889fe3f43edd128a53eee7 | sha256sum -c
+          printf '%s  bin/cluster-panel\n' 0f6699bdb17f405a769140608b2cb8e2c3bd6e6316176172ce76fc6eea5e31f3 | sha256sum -c
+          chmod 0555 bin/*
+          install -m 0444 "$GITHUB_WORKSPACE/.github/observe-panel-bootstrap.py" bin/
+          docker pull --quiet --platform linux/amd64 docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+      - name: Observe normal initialization without database writes
+        run: |
+          set -euo pipefail
+          timeout --kill-after=5s 240s docker run --rm --pull=never --platform linux/amd64 --init \
+            --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=256m,mode=1777' --pids-limit 256 \
+            --mount "type=bind,src=$RUNNER_TEMP/bin,dst=/suite,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/raw,dst=/evidence" --workdir /tmp \
+            docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d \
+            python3 -I -B /suite/observe-panel-bootstrap.py /evidence \
+            > "$RUNNER_TEMP/results/summary.jsonl" 2> "$RUNNER_TEMP/raw/container-error.txt"
+      - name: Encrypt private initialization evidence
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tar -czf "$RUNNER_TEMP/raw.tar.gz" -C "$RUNNER_TEMP/raw" .
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/raw.tar.gz" -outform DER \
+            -out "$RUNNER_TEMP/results/private-evidence.cms" "$GITHUB_WORKSPACE/.github/evidence-recipient.pem"
+          sha256sum "$RUNNER_TEMP/results/private-evidence.cms" > "$RUNNER_TEMP/results/ciphertext.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: panel-bootstrap-evidence
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
