@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -49,10 +50,11 @@ def save_reply(destination, name, reply):
 def observe(name, executable, output):
     destination = output / name
     destination.mkdir(mode=0o700)
-    verdict = {"application": name, "started": False, "http_status": None}
+    verdict = {"application": name, "started": False, "http_status": None,
+               "network_interfaces": len(socket.if_nameindex())}
     with tempfile.TemporaryDirectory() as work:
-        config = Path(work) / "config"
-        config.mkdir(mode=0o700)
+        config = Path("/etc/gpa") if name == "cluster-v23" else Path(work) / "config"
+        config.mkdir(mode=0o700, exist_ok=True)
         process = None
         try:
             with (destination / "process.log").open("wb") as log:
@@ -130,5 +132,10 @@ def observe(name, executable, output):
 if __name__ == "__main__":
     os.umask(0o077)
     destination = Path(sys.argv[1])
-    for label, binary in (("free-v53", "/suite/free-panel"), ("cluster-v23", "/suite/cluster-panel")):
+    applications = (("free-v53", "/suite/free-panel"), ("cluster-v23", "/suite/cluster-panel"))
+    if len(sys.argv) == 3:
+        applications = tuple(pair for pair in applications if pair[0] == sys.argv[2])
+        if not applications:
+            raise SystemExit("unknown application")
+    for label, binary in applications:
         observe(label, binary, destination)

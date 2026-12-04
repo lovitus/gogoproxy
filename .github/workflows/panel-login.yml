@@ -1,0 +1,105 @@
+name: Provision actual panel login and controller prerequisites
+on:
+  push:
+    branches: [verify/v152-dec04-login]
+permissions:
+  contents: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        application: [free-login, cluster-network]
+    env:
+      APPLICATION: ${{ matrix.application }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare verified vendor application and tools
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/bin" "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          if [[ "$APPLICATION" == free-login ]]; then
+            url=https://github.com/snail007/proxy_admin_free/releases/download/v5.3/proxy-admin_linux-amd64.tar.gz
+            archive=1476feb3f33c87b4ea1ad8f4edc7cb5004559c48453c9f4ec6d7280438ad4537
+            executable=5b14afe201c0d21f47eac0f9786f6a84c42066a2d6889fe3f43edd128a53eee7
+            name=free-panel
+            image=goproxy-panel-browser:verification
+            docker build --platform linux/amd64 -t "$image" -f .github/panel-browser.Dockerfile .github \
+              > "$RUNNER_TEMP/raw/tool-build.log" 2>&1
+          else
+            url=https://github.com/snail007/proxy-admin-cluster/releases/download/v2.3/proxy-admin_linux-amd64.tar.gz
+            archive=747ae1ca5206c7ace5595c5e825a08c3738b6a83f39e4f8e620c0afc2ac3c2ef
+            executable=0f6699bdb17f405a769140608b2cb8e2c3bd6e6316176172ce76fc6eea5e31f3
+            name=cluster-panel
+            image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+            docker pull --quiet --platform linux/amd64 "$image"
+          fi
+          printf 'IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 --connect-timeout 15 --max-time 120 \
+            -o "$RUNNER_TEMP/application.tar.gz" "$url"
+          cd "$RUNNER_TEMP"
+          printf '%s  application.tar.gz\n' "$archive" | sha256sum -c
+          tar -xzOf application.tar.gz proxy-admin > "bin/$name"
+          printf '%s  bin/%s\n' "$executable" "$name" | sha256sum -c
+          chmod 0555 "bin/$name"
+          install -m 0444 "$GITHUB_WORKSPACE/.github/observe-panel-bootstrap.py" bin/
+          install -m 0444 "$GITHUB_WORKSPACE/.github/observe-panel-login.py" bin/
+      - name: Exercise a disposable internal network without external access
+        run: |
+          set -euo pipefail
+          network="goproxy-$GITHUB_RUN_ID-$APPLICATION"
+          cidfile="$RUNNER_TEMP/container.cid"
+          cleanup() {
+            if [[ -s "$cidfile" ]]; then
+              id=$(cat "$cidfile")
+              [[ "$id" =~ ^[0-9a-f]{64}$ ]] && docker rm -f "$id" >/dev/null 2>&1 || true
+            fi
+            docker network rm "$network" >/dev/null 2>&1
+          }
+          trap cleanup EXIT
+          docker network create --internal "$network" >/dev/null
+          script=(/suite/observe-panel-bootstrap.py /evidence cluster-v23)
+          if [[ "$APPLICATION" == free-login ]]; then
+            script=(/suite/observe-panel-login.py)
+          fi
+          rc=0
+          timeout --kill-after=5s 300s docker run --rm --pull=never --platform linux/amd64 --init \
+            --cidfile "$cidfile" --network "$network" --dns 127.0.0.1 \
+            --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=512m,mode=1777' --shm-size=256m --pids-limit 512 \
+            --tmpfs "/etc/gpa:rw,nosuid,nodev,size=32m,mode=0700,uid=$(id -u),gid=$(id -g)" \
+            --env HOME=/tmp --env APPLICATION="$APPLICATION" \
+            --mount "type=bind,src=$RUNNER_TEMP/bin,dst=/suite,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/raw,dst=/evidence" --workdir /tmp \
+            "$IMAGE" python3 -I -B "${script[@]}" \
+            > "$RUNNER_TEMP/raw/container-output.txt" 2> "$RUNNER_TEMP/raw/container-error.txt" || rc=$?
+          if [[ "$APPLICATION" == free-login && -f "$RUNNER_TEMP/raw/verdict.json" ]]; then
+            jq -c '{application,authenticated,authenticated_request,protected_view,anonymous_rejected,normal_captcha_login,management_views,creation_forms,stage,error}' \
+              "$RUNNER_TEMP/raw/verdict.json" > "$RUNNER_TEMP/results/summary.jsonl"
+          elif [[ "$APPLICATION" == cluster-network && -f "$RUNNER_TEMP/raw/cluster-v23/verdict.json" ]]; then
+            jq -c '{application,started,http_status,exit_code,final_exit_code,network_interfaces,config_file_count,error}' \
+              "$RUNNER_TEMP/raw/cluster-v23/verdict.json" > "$RUNNER_TEMP/results/summary.jsonl"
+          fi
+          cleanup || rc=1
+          trap - EXIT
+          exit "$rc"
+      - name: Encrypt raw evidence before upload
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tar -czf "$RUNNER_TEMP/raw.tar.gz" -C "$RUNNER_TEMP/raw" .
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/raw.tar.gz" -outform DER \
+            -out "$RUNNER_TEMP/results/private-evidence.cms" "$GITHUB_WORKSPACE/.github/evidence-recipient.pem"
+          sha256sum "$RUNNER_TEMP/results/private-evidence.cms" > "$RUNNER_TEMP/results/ciphertext.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: panel-${{ matrix.application }}-evidence
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
