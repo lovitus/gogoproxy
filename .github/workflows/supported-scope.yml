@@ -1,0 +1,218 @@
+name: Verify supported scope and retained safety gates
+on:
+  push:
+    branches: [codex/verify-v152-supported-dec04]
+permissions:
+  contents: read
+  actions: read
+env:
+  BINARY_SOURCE: 34d14eb9b8bfea836f99129e1b3c86a856f87967
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - name: Run the full supported suite with the race detector
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          rc=0
+          timeout --kill-after=5s 450s go test -race -mod=readonly -tags=with_gvisor -count=1 -json ./... \
+            > "$RUNNER_TEMP/raw/events.jsonl" 2> "$RUNNER_TEMP/raw/test-stderr.txt" || rc=$?
+          jq -r 'select(.Action=="pass" or .Action=="fail" or .Action=="skip") |
+            select(.Test == null or .Action != "pass") | [.Package, (.Test // "(package)"), .Action] | @tsv' \
+            "$RUNNER_TEMP/raw/events.jsonl" > "$RUNNER_TEMP/results/tests.tsv"
+          jq -s '{passed: map(select(.Action=="pass" and .Test!=null))|length,
+            failed: map(select(.Action=="fail" and .Test!=null))|length,
+            skipped: map(select(.Action=="skip" and .Test!=null))|length}' \
+            "$RUNNER_TEMP/raw/events.jsonl" > "$RUNNER_TEMP/results/counts.json"
+          if grep -q 'WARNING: DATA RACE' "$RUNNER_TEMP/raw/events.jsonl"; then
+            echo data-race >> "$RUNNER_TEMP/results/tests.tsv"
+          fi
+          printf 'exit_code=%s\nsource=%s\nscope=supported\n' "$rc" "$GITHUB_SHA" > "$RUNNER_TEMP/results/test-status.txt"
+          cat "$RUNNER_TEMP/results/tests.tsv" "$RUNNER_TEMP/results/counts.json"
+          exit "$rc"
+      - name: Vet all packages
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          rc=0
+          timeout --kill-after=3s 75s go vet -mod=readonly -tags=with_gvisor ./... > "$RUNNER_TEMP/raw/vet.txt" 2>&1 || rc=$?
+          printf 'vet_exit_code=%s\n' "$rc" > "$RUNNER_TEMP/results/vet-status.txt"
+          exit "$rc"
+      - name: Encrypt raw evidence
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          tar -czf "$RUNNER_TEMP/raw.tar.gz" -C "$RUNNER_TEMP/raw" .
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/raw.tar.gz" -outform DER \
+            -out "$RUNNER_TEMP/results/private-evidence.cms" .github/evidence-recipient.pem
+          (cd "$RUNNER_TEMP/results" && sha256sum private-evidence.cms) > "$RUNNER_TEMP/results/ciphertext.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: supported-full-suite
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-connect-order-linux-amd64
+          path: ${{ runner.temp }}/previous
+          run-id: 47110184717
+          github-token: ${{ github.token }}
+      - name: Reuse the verified binary and package support documents
+        run: |
+          set -euo pipefail
+          umask 077
+          git diff --exit-code "$BINARY_SOURCE" -- . ':!README.md' ':!UNSUPPORTED.md' ':!.github' ':!acceptance' ':!*_test.go'
+          cd "$RUNNER_TEMP"
+          printf '%s  previous/proxy-linux-amd64.tar.gz\n' fd39623f9f074efa0b95e88985607e06d9fcdc769c2866a6ef9244b2890c7ecd | sha256sum -c
+          mkdir package installed results
+          tar -xzf previous/proxy-linux-amd64.tar.gz -C package
+          old=$(sha256sum package/proxy | cut -d' ' -f1)
+          install -m 0644 "$GITHUB_WORKSPACE/README.md" "$GITHUB_WORKSPACE/UNSUPPORTED.md" \
+            "$GITHUB_WORKSPACE/readme-original-project-cn.md" package/
+          (cd package && tar -czf "$RUNNER_TEMP/proxy-linux-amd64.tar.gz" -- *)
+          tar -xzf proxy-linux-amd64.tar.gz -C installed
+          test "$old" = "$(sha256sum installed/proxy | cut -d' ' -f1)"
+          for document in README.md UNSUPPORTED.md readme-original-project-cn.md; do
+            cmp "$GITHUB_WORKSPACE/$document" "installed/$document"
+          done
+          sha256sum proxy-linux-amd64.tar.gz > results/package.sha256
+          printf 'binary_source=%s\nverification_source=%s\nbinary_sha256=%s\n' \
+            "$BINARY_SOURCE" "$GITHUB_SHA" "$old" > results/provenance.txt
+          echo 'stage=package result=PASS criterion=unchanged-binary-and-shipped-support-documents' > results/package.txt
+      - name: Exercise the installed CLI and SSH
+        run: |
+          set -euo pipefail
+          python3 -I -B acceptance/package_cli_e2e.py "$RUNNER_TEMP/installed" | tee "$RUNNER_TEMP/results/smoke.txt"
+          python3 -I -B acceptance/ssh_cli_e2e.py "$RUNNER_TEMP/installed/proxy" | tee -a "$RUNNER_TEMP/results/smoke.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: supported-scope-linux-amd64
+          path: ${{ runner.temp }}/proxy-linux-amd64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: supported-package-results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  cli:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [dns, p2p, mux, multi, cluster]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: supported-scope-linux-amd64
+          path: ${{ runner.temp }}/installed
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: supported-package-results
+          path: ${{ runner.temp }}/package-results
+      - name: Exercise supported functions on isolated loopback
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          mkdir -m 0755 suite
+          mkdir -m 0700 raw results
+          (cd installed && sha256sum -c ../package-results/package.sha256)
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-redirs 5 --connect-timeout 15 --max-time 120 -o upstream.tgz \
+            https://github.com/snail007/goproxy/releases/download/v15.2/proxy-linux-amd64.tar.gz
+          printf '%s  upstream.tgz\n' 212dbae3b69fd0153d072e34e9a936384f8c25ccafecd8331e58cb3ea6235555 | sha256sum -c
+          tar -xzOf upstream.tgz -- proxy > suite/upstream
+          tar -xzOf installed/proxy-linux-amd64.tar.gz -- proxy > suite/candidate
+          chmod 0555 suite/upstream suite/candidate
+          install -m 0444 "$GITHUB_WORKSPACE/acceptance/tunnel_cli_e2e.py" \
+            "$GITHUB_WORKSPACE/acceptance/package_cli_e2e.py" suite/
+          image=docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+          docker pull --quiet --platform linux/amd64 "$image"
+          cidfile="$RUNNER_TEMP/owned.cid"
+          cleanup() {
+            if [[ -s "$cidfile" ]]; then
+              local id
+              IFS= read -r id < "$cidfile"
+              [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+              timeout --kill-after=2s 8s docker rm --force "$id" >/dev/null 2>&1 || return 1
+            fi
+          }
+          trap 'cleanup' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          runner=(docker run --pull=never --platform linux/amd64 --cidfile "$cidfile" --init
+            --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534
+            --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=128m,mode=1777' --pids-limit 256
+            --mount "type=bind,src=$RUNNER_TEMP/suite,dst=/suite,readonly" --workdir /tmp)
+          if [[ "$FAMILY" == dns ]]; then
+            runner+=(--dns 127.0.0.7 --sysctl net.ipv4.ip_unprivileged_port_start=0)
+          elif [[ "$FAMILY" == cluster ]]; then
+            runner+=(--add-host=cluster-controller.test:127.0.0.1)
+          fi
+          rc=0
+          timeout --kill-after=5s 550s "${runner[@]}" "$image" python3 -I -B /suite/tunnel_cli_e2e.py \
+            --scope supported --upstream /suite/upstream --candidate /suite/candidate --family "$FAMILY" --udp \
+            > raw/cli.txt 2> raw/stderr.txt || rc=$?
+          cleanup || rc=1
+          trap - EXIT
+          LC_ALL=C awk '
+            NF == 3 && length($0) <= 180 &&
+              $1 ~ /^stage=[A-Za-z0-9.-]+$/ &&
+              $2 ~ /^result=(INFO|START|PASS|FAIL|LIMIT|BASELINE_FAIL|BLOCKED)$/ &&
+              $3 ~ /^criterion=[a-z0-9.-]+$/ { print; next }
+            { invalid=1 }
+            END { if (invalid) exit 1 }
+          ' raw/cli.txt > "results/$FAMILY.txt" || rc=1
+          grep -Fxq 'stage=scope result=INFO criterion=supported-functional' "results/$FAMILY.txt" || rc=1
+          grep -Fxq 'stage=run result=PASS criterion=supported-matrix' "results/$FAMILY.txt" || rc=1
+          printf 'exit_code=%s\nscope=supported\nfamily=%s\nverification_source=%s\nbinary_source=%s\n' \
+            "$rc" "$FAMILY" "$GITHUB_SHA" "$BINARY_SOURCE" > results/provenance.txt
+          cat "results/$FAMILY.txt"
+          exit "$rc"
+      - name: Encrypt raw evidence
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/raw" "$RUNNER_TEMP/results"
+          tar -czf "$RUNNER_TEMP/raw.tar.gz" -C "$RUNNER_TEMP/raw" .
+          openssl cms -encrypt -binary -aes-256-cbc -in "$RUNNER_TEMP/raw.tar.gz" -outform DER \
+            -out "$RUNNER_TEMP/results/private-evidence.cms" .github/evidence-recipient.pem
+          (cd "$RUNNER_TEMP/results" && sha256sum private-evidence.cms) > "$RUNNER_TEMP/results/ciphertext.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() }}
+        with:
+          name: supported-${{ matrix.family }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
