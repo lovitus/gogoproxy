@@ -47,24 +47,24 @@ type Config struct {
 	ParentTLSSingle bool
 
 	// SSH upstream options
-	SSHUser string
-	SSHPass string
-	SSHKey  string
+	SSHUser          string
+	SSHPass          string
+	SSHKey           string
 	SSHKeyPassphrase string
 
 	// Smart routing
-	Always       bool   // always use parent
-	Intelligent  string // intelligent | direct | parent
+	Always        bool   // always use parent
+	Intelligent   string // intelligent | direct | parent
 	ProbeInterval time.Duration
 	ProbeTimeout  time.Duration
-	BlockedFile  string // domain → use parent
-	DirectFile   string // domain → go direct
-	StopFile     string
-	OnlyFile     string
-	StopPortFile string
-	GeoIPFile    string // MaxMind MMDB for GeoIP routing
-	GeoSiteFile  string // GeoSite domain list for routing
-	GeoCountry   string // ISO country code: route matching IPs/domains via parent
+	BlockedFile   string // domain → use parent
+	DirectFile    string // domain → go direct
+	StopFile      string
+	OnlyFile      string
+	StopPortFile  string
+	GeoIPFile     string // MaxMind MMDB for GeoIP routing
+	GeoSiteFile   string // GeoSite domain list for routing
+	GeoCountry    string // ISO country code: route matching IPs/domains via parent
 
 	// Auth
 	AuthFile      string
@@ -131,32 +131,32 @@ type Config struct {
 
 // Service is the HTTP proxy service.
 type Service struct {
-	lifecycle sync.Mutex
-	stopped bool
-	workers sync.WaitGroup
-	kcpSessions transport.KCPSessionPool
-	cfg          Config
-	resolver     *utils.DNSResolver
-	listeners    []net.Listener
-	balancer     *lb.Balancer
-	domFilt      *filter.DomainFilter
-	reachability *filter.Reachability
-	access       *filter.AccessFilter
-	ipFilt       *filter.IPFilter
-	geoIPReader  *geoip.Reader
-	geoSiteList  *geosite.List
-	authn        auth.Authenticator
+	lifecycle           sync.Mutex
+	stopped             bool
+	workers             sync.WaitGroup
+	kcpSessions         transport.KCPSessionPool
+	cfg                 Config
+	resolver            *utils.DNSResolver
+	listeners           []net.Listener
+	balancer            *lb.Balancer
+	domFilt             *filter.DomainFilter
+	reachability        *filter.Reachability
+	access              *filter.AccessFilter
+	ipFilt              *filter.IPFilter
+	geoIPReader         *geoip.Reader
+	geoSiteList         *geosite.List
+	authn               auth.Authenticator
 	localCredentialAuth bool
-	userLimit    *auth.UserConnLimiter
-	ipLimit      *auth.UserConnLimiter
-	connRate     *utils.ConnRateLimiter
-	keyRate      *utils.KeyedConnRateLimiter
-	byteRate     *utils.KeyedByteRateLimiter
-	control      *utils.ControlManager
-	connLimit    *utils.ConcurrentLimiter
-	bindSelector *utils.BindSelector
+	userLimit           *auth.UserConnLimiter
+	ipLimit             *auth.UserConnLimiter
+	connRate            *utils.ConnRateLimiter
+	keyRate             *utils.KeyedConnRateLimiter
+	byteRate            *utils.KeyedByteRateLimiter
+	control             *utils.ControlManager
+	connLimit           *utils.ConcurrentLimiter
+	bindSelector        *utils.BindSelector
 	loopGuard           *utils.ProxyLoopGuard
-	cancel       context.CancelFunc
+	cancel              context.CancelFunc
 }
 
 func New(cfg Config) (*Service, error) {
@@ -303,9 +303,9 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 	}
 	localCompress := s.cfg.LocalCompress || s.cfg.Compress
 	lOpts := transport.Options{
-		TLSSingle: s.cfg.LocalTLSSingle,
+		TLSSingle:  s.cfg.LocalTLSSingle,
 		HTTP2Proxy: true,
-		WSCipher: s.cfg.LocalWS,
+		WSCipher:   s.cfg.LocalWS,
 		TCPSCipher: s.cfg.LocalTCPS,
 		Type:       s.cfg.LocalType,
 		CertFile:   s.cfg.CertFile,
@@ -378,14 +378,16 @@ func (s *Service) acceptLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
-				utils.Warn("http accept: %v", err)
-				time.Sleep(100 * time.Millisecond)
-				continue
 			}
+			var netErr net.Error
+			utils.Warn("http accept: %v", err)
+			if !errors.As(err, &netErr) || !netErr.Temporary() {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
 		if !s.connRate.Allow() {
 			conn.Close()

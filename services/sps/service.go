@@ -452,13 +452,16 @@ func (s *Service) acceptLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
-				time.Sleep(50 * time.Millisecond)
-				continue
 			}
+			var netErr net.Error
+			utils.Warn("sps accept: %v", err)
+			if !errors.As(err, &netErr) || !netErr.Temporary() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		if !s.connRate.Allow() {
 			conn.Close()

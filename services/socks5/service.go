@@ -125,34 +125,34 @@ type Config struct {
 }
 
 type Service struct {
-	kcpSessions  transport.KCPSessionPool
-	cfg          Config
-	resolver     *utils.DNSResolver
-	udpRoute     socksudp.Outbound
-	lners        []net.Listener
-	balancer     *lb.Balancer
-	domFilt      *filter.DomainFilter
-	reachability *filter.Reachability
-	access       *filter.AccessFilter
-	ipFilt       *filter.IPFilter
-	geoIPReader  *geoip.Reader
-	geoSiteList  *geosite.List
-	authn        auth.Authenticator
+	kcpSessions         transport.KCPSessionPool
+	cfg                 Config
+	resolver            *utils.DNSResolver
+	udpRoute            socksudp.Outbound
+	lners               []net.Listener
+	balancer            *lb.Balancer
+	domFilt             *filter.DomainFilter
+	reachability        *filter.Reachability
+	access              *filter.AccessFilter
+	ipFilt              *filter.IPFilter
+	geoIPReader         *geoip.Reader
+	geoSiteList         *geosite.List
+	authn               auth.Authenticator
 	localCredentialAuth bool
-	userLimit    *auth.UserConnLimiter
-	ipLimit      *auth.UserConnLimiter
-	connRate     *utils.ConnRateLimiter
-	keyRate      *utils.KeyedConnRateLimiter
-	byteRate     *utils.KeyedByteRateLimiter
-	control      *utils.ControlManager
-	fixedUDP     *socksudp.Relay
-	connLimit    *utils.ConcurrentLimiter
-	bindSelector *utils.BindSelector
+	userLimit           *auth.UserConnLimiter
+	ipLimit             *auth.UserConnLimiter
+	connRate            *utils.ConnRateLimiter
+	keyRate             *utils.KeyedConnRateLimiter
+	byteRate            *utils.KeyedByteRateLimiter
+	control             *utils.ControlManager
+	fixedUDP            *socksudp.Relay
+	connLimit           *utils.ConcurrentLimiter
+	bindSelector        *utils.BindSelector
 	loopGuard           *utils.ProxyLoopGuard
-	lifecycle    sync.Mutex
-	workers      sync.WaitGroup
-	stopped      bool
-	cancel       context.CancelFunc
+	lifecycle           sync.Mutex
+	workers             sync.WaitGroup
+	stopped             bool
+	cancel              context.CancelFunc
 }
 
 func New(cfg Config) (*Service, error) {
@@ -398,13 +398,16 @@ func (s *Service) acceptLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
-				time.Sleep(50 * time.Millisecond)
-				continue
 			}
+			var netErr net.Error
+			utils.Warn("socks5 accept: %v", err)
+			if !errors.As(err, &netErr) || !netErr.Temporary() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		if !s.connRate.Allow() {
 			conn.Close()
@@ -895,12 +898,12 @@ func (s *Service) parentTransport() transport.Options {
 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
 		TCPSCipher: s.cfg.ParentTCPS,
 		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
-		TLSSingle: s.cfg.ParentTLSSingle,
+		TLSSingle:  s.cfg.ParentTLSSingle,
 		EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
 		SSHUser: s.cfg.SSHUser, SSHPass: s.cfg.SSHPass, SSHKey: s.cfg.SSHKey,
 		SSHKeyPassphrase: s.cfg.SSHKeyPassphrase,
-		Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper, Resolver: s.resolver,
+		Timeout:          s.cfg.Timeout, Jumper: s.cfg.Jumper, Resolver: s.resolver,
 	}
 }
 

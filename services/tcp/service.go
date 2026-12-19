@@ -3,6 +3,7 @@ package tcp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -23,52 +24,52 @@ type Config struct {
 	LocalWS, ParentWS utils.WSCipherConfig
 	LocalTCPS         utils.StreamCipherConfig
 	ParentTCPS        utils.StreamCipherConfig
-	LocalAddrs       []string
-	LocalType        string // tcp | tls
-	IsTLS            bool   // local side TLS (alternative flag)
-	CertFile         string
-	KeyFile          string
-	CertBytes        []byte
-	KeyBytes         []byte
-	ParentAddrs      []string
-	ParentType       string // tcp | tls | udp
-	EncryptKey       string
-	Compress         bool
-	LocalEncryptKey  string
-	ParentEncryptKey string
-	LocalCompress    bool
-	ParentCompress   bool
-	KCPKey           string
-	KCPConfig        *transport.KCPConfig
-	Timeout          time.Duration
-	MaxConns         int64
-	MaxConnsRate     int64
-	RateLimit        int64
-	IPRate           int64
-	PortRate         int64
-	TrafficURL       string
-	TrafficMode      string
-	TrafficInterval  time.Duration
-	FastGlobal       bool
-	IPAllowFile      string
-	IPDenyFile       string
-	LBMethod         string
-	LBTimeout        time.Duration
-	LBRetryTime      time.Duration
-	LBOnlyHA         bool
-	BindListen       bool
-	BindIPs          []string
-	BindRefresh      time.Duration
-	Jumper           string
-	LockPort         bool
+	LocalAddrs        []string
+	LocalType         string // tcp | tls
+	IsTLS             bool   // local side TLS (alternative flag)
+	CertFile          string
+	KeyFile           string
+	CertBytes         []byte
+	KeyBytes          []byte
+	ParentAddrs       []string
+	ParentType        string // tcp | tls | udp
+	EncryptKey        string
+	Compress          bool
+	LocalEncryptKey   string
+	ParentEncryptKey  string
+	LocalCompress     bool
+	ParentCompress    bool
+	KCPKey            string
+	KCPConfig         *transport.KCPConfig
+	Timeout           time.Duration
+	MaxConns          int64
+	MaxConnsRate      int64
+	RateLimit         int64
+	IPRate            int64
+	PortRate          int64
+	TrafficURL        string
+	TrafficMode       string
+	TrafficInterval   time.Duration
+	FastGlobal        bool
+	IPAllowFile       string
+	IPDenyFile        string
+	LBMethod          string
+	LBTimeout         time.Duration
+	LBRetryTime       time.Duration
+	LBOnlyHA          bool
+	BindListen        bool
+	BindIPs           []string
+	BindRefresh       time.Duration
+	Jumper            string
+	LockPort          bool
 }
 
 // Service implements TCP port forwarding.
 type Service struct {
-	lifecycle sync.Mutex
-	stopped bool
-	workers sync.WaitGroup
-	kcpSessions transport.KCPSessionPool
+	lifecycle    sync.Mutex
+	stopped      bool
+	workers      sync.WaitGroup
+	kcpSessions  transport.KCPSessionPool
 	cfg          Config
 	lners        []net.Listener
 	balancer     *lb.Balancer
@@ -147,8 +148,8 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 	}
 	localCompress := s.cfg.LocalCompress || s.cfg.Compress
 	lOpts := transport.Options{
-		TLSSingle: s.cfg.LocalTLSSingle,
-		WSCipher: s.cfg.LocalWS,
+		TLSSingle:  s.cfg.LocalTLSSingle,
+		WSCipher:   s.cfg.LocalWS,
 		TCPSCipher: s.cfg.LocalTCPS,
 		Type:       localType,
 		CertFile:   s.cfg.CertFile,
@@ -212,13 +213,16 @@ func (s *Service) acceptLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
-				time.Sleep(50 * time.Millisecond)
-				continue
 			}
+			var netErr net.Error
+			utils.Warn("tcp accept: %v", err)
+			if !errors.As(err, &netErr) || !netErr.Temporary() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		if !s.connRate.Allow() {
 			conn.Close()
