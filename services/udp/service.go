@@ -112,6 +112,7 @@ func (s *Service) Start(ctx context.Context) error {
 			s.serveUDP(ctx, l)
 		}()
 	}
+	context.AfterFunc(ctx, s.Stop)
 	return nil
 }
 

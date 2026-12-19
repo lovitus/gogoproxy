@@ -201,7 +201,7 @@ func TestProxyAliasHelpCLI(t *testing.T) {
 		services, advertised []string
 	}{
 		{[]string{"tserver", "tclient"}, []string{"-P, --parent", "--bridge"}},
-		{[]string{"http"}, []string{"-g, --local-bind-ips", "--gateway"}},
+		{[]string{"http"}, []string{"-g, --gateway", "--local-bind-ips"}},
 		{[]string{"socks", "sps"}, []string{"-g, --local-bind-ips"}},
 	} {
 		for _, service := range group.services {
@@ -604,7 +604,6 @@ func TestProxyLocalBindIPsCLI(t *testing.T) {
 	startAliasCLI(t, "sps", "-p", parent, "--auth-url", parentAuth.URL, "--auth-nouser",
 		"--rewrite", "str://*="+origin.Listener.Addr().String(), "--max-conns-rate", "0")
 	for _, tc := range []struct{ name, service, secondFlag string }{
-		{"http-repeated-short", "http", "-g"},
 		{"http", "http", "--local-bind-ips"},
 		{"socks", "socks", "--local-bind-ips"},
 		{"sps", "sps", "--local-bind-ips"},
@@ -613,7 +612,7 @@ func TestProxyLocalBindIPsCLI(t *testing.T) {
 			previousQuestions := gatewayQuestions()
 			entry := aliasCLIAddr(t)
 			args := []string{tc.service, "-p", entry, "-P", parent, "-T", "tcp", "--max-conns-rate", "0",
-				"-g", public4, tc.secondFlag, "[" + public6 + "]", "--dns-address", dnsAddr}
+				"--local-bind-ips", public4, tc.secondFlag, "[" + public6 + "]", "--dns-address", dnsAddr}
 			protocols := []string{tc.service}
 			if tc.service == "sps" {
 				protocols = []string{"http", "socks"}
@@ -674,7 +673,7 @@ func TestProxyLocalBindIPsCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		startAliasCLI(t, "http", "-p", entry+","+second, "-P", parent, "-T", "tcp", "--always",
-			"--gateway", gateway+"; [::1], 127.0.0.1", "-g", public4, "--dns-address", resolver, "--dns-ttl", "0")
+			"-g", gateway+"; [::1], 127.0.0.1, "+public4, "--dns-address", resolver, "--dns-ttl", "0")
 		before := parentRequests.Load()
 		got := aliasCONNECT(t, "http", entry, origin.Listener.Addr().String(), "/legacy-direct")
 		if got != http.StatusOK || parentRequests.Load() != before {

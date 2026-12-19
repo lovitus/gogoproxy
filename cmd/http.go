@@ -31,8 +31,11 @@ func init() {
 	f.StringP("stop", "", "", "domain deny-list file")
 	f.StringP("only", "", "", "domain allow-list file")
 	f.StringP("stop-port", "", "", "port deny-list file")
-	f.StringArrayP("local-bind-ips", "g", nil, localBindIPsHelp)
-	f.String("gateway", "", "public gateway host(s) that bypass parents on non-listening ports")
+	// -g is the v15.2 HTTP gateway flag. Keep local-bind-ips available as a
+	// long-only compatibility extension because the upstream manual assigns -g
+	// to gateway addresses.
+	f.StringArray("local-bind-ips", nil, localBindIPsHelp)
+	f.StringP("gateway", "g", "", "public gateway host(s) that bypass parents on non-listening ports")
 	f.StringArrayP("auth", "a", nil, "basic auth user:pass (repeatable)")
 	f.StringP("auth-file", "F", "", "auth file, one user:pass per line")
 	f.StringP("auth-url", "", "", "API auth URL")

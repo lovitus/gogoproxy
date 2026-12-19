@@ -26,6 +26,36 @@ func TestTargetAddrMirrorsLocalPortUnlessLocked(t *testing.T) {
 	}
 }
 
+func TestContextCancellationClosesUDPListeners(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	svc, err := New(Config{LocalAddrs: []string{"127.0.0.1:0"}, ParentAddrs: []string{"127.0.0.1:9"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	listener := svc.listeners[0]
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1)
+		_, _, err := listener.ReadPacket(buf)
+		readErr <- err
+	}()
+	cancel()
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("UDP listener returned a packet after context cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP listener remained open after context cancellation")
+	}
+}
+
 func TestOutboundSourceAtFramedUDPParent(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("uses multiple addresses in the Linux loopback /8")
