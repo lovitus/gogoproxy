@@ -22,6 +22,14 @@ HTTP 命令的 `-g` 按原中文手册表示网关公网地址，用于绕过上
 
 `proxy tun --auto-route --stack system --socks5 127.0.0.1:1080` 将 TUN 流量转给指定的 SOCKS5 服务。省略 `--socks5` 时直接连接目标。TCP 应用可以在发送请求后用 `shutdown(SHUT_WR)` 结束上传，再继续读取目标的完整响应。
 
+## Linux 透明代理
+
+`proxy sps --redir -p :8888 -P http://127.0.0.1:8080` 使用 Linux
+netfilter 的原始目标地址转发 TCP 连接。IPv4 使用 `SO_ORIGINAL_DST`，IPv6
+使用 `IP6T_SO_ORIGINAL_DST`。两种协议都要求内核重定向规则已经把连接送到
+SPS 监听端口，程序不会自行安装 iptables/nftables 规则。非 Linux 系统会在
+启动时拒绝 `--redir`。
+
 ## 自定义 DNS
 
 `proxy dns -f cache.dat` 指定持久化缓存。Linux 实测中，两个候选进程写入的 A 和 HTTPS 记录都能由 v15.2 原版读回；原版补写的记录也能在候选进程重启后命中。对非标准端口的解析器，原版在 `--forward` 中使用明确的 `IP:端口` 时可以完成这项互通测试。相同环境下只用 `-q IP#端口` 时，原版能读缓存，但未缓存的查询没有到达指定解析器。
