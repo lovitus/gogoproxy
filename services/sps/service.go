@@ -153,12 +153,17 @@ type Service struct {
 }
 
 func New(cfg Config) (*Service, error) {
+	if cfg.Luminati {
+		return nil, errors.New("SPS --luminati is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
+	}
 	jumper, err := utils.ParseJumperForUpstreams(cfg.Jumper, cfg.ParentType, cfg.ParentAddrs, func(addr, fallback string) (string, error) {
 		ep, err := parseParentEndpoint(addr, cfg.ParentProto)
 		if err != nil {
 			return "", err
 		}
-		ep.applyLuminati(cfg.Luminati)
+		if ep.luminati {
+			return "", errors.New("SPS upstream luminati mode is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
+		}
 		return ep.TransportType(fallback), nil
 	})
 	if err != nil {
@@ -301,7 +306,13 @@ func New(cfg Config) (*Service, error) {
 		for _, raw := range cfg.ParentAddrs {
 			addr, _ := utils.SplitUpstreamWeight(raw)
 			ep, err := parseParentEndpoint(addr, cfg.ParentProto)
-			if err != nil || !ep.acceptsClientCredentials() {
+			if err != nil {
+				continue
+			}
+			if ep.luminati {
+				return nil, errors.New("SPS upstream luminati mode is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
+			}
+			if !ep.acceptsClientCredentials() {
 				continue
 			}
 			s.parentTakesUserPass = true
@@ -1762,19 +1773,15 @@ func (ep parentEndpoint) acceptsClientCredentials() bool {
 	return ep.Proto == "http" || ep.Proto == "socks"
 }
 
-func (ep *parentEndpoint) applyLuminati(force bool) {
-	ep.luminati = ep.luminati || force
-	if ep.luminati {
-		ep.Proto = "http"
-	}
-}
-
 // Only a parent selected from -P is eligible for the client credential row
 // of README 6.6. A per-request routing result may supply its own credentials.
 func (s *Service) selectedParent(raw string, fromConfiguredPool bool, client proxyCredentials) (parentEndpoint, error) {
 	ep, err := parseParentEndpoint(raw, s.cfg.ParentProto)
 	if err != nil {
 		return parentEndpoint{}, err
+	}
+	if ep.luminati {
+		return parentEndpoint{}, errors.New("SPS upstream luminati mode is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
 	}
 	if !ep.present {
 		if s.cfg.ParentAuth != "" {
@@ -1787,7 +1794,6 @@ func (s *Service) selectedParent(raw string, fromConfiguredPool bool, client pro
 			ep.proxyCredentials = client
 		}
 	}
-	ep.applyLuminati(s.cfg.Luminati)
 	if ep.present && ep.Proto == "socks" && (ep.user == "" || ep.pass == "") {
 		return parentEndpoint{}, fmt.Errorf("SOCKS5 requires a nonempty username and password")
 	}

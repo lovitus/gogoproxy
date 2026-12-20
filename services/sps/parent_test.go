@@ -67,6 +67,26 @@ func TestParseParentEndpointQueryOptions(t *testing.T) {
 	}
 }
 
+func TestSPSLuminatiModeIsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "flag", cfg: Config{Luminati: true}},
+		{name: "parent query", cfg: Config{ParentAddrs: []string{"http://127.0.0.1:8080?luminati=true"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, err := New(tc.cfg)
+			if svc != nil {
+				svc.Stop()
+			}
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "luminati") || !strings.Contains(strings.ToLower(err.Error()), "unsupported") {
+				t.Fatalf("New() error = %v, want an explicit unsupported luminati error", err)
+			}
+		})
+	}
+}
+
 func TestParseParentEndpointDynamicWebSocketOptions(t *testing.T) {
 	raw := "http://example.com:8080/tunnel?parent-type=ws&parent-ws-method=aes-256-cfb&parent-ws-password=secret"
 	got, err := parseParentEndpoint(raw, "http")
@@ -97,14 +117,14 @@ func TestParseParentEndpointNormalizesRawSocks5Default(t *testing.T) {
 func TestSPSJumperEffectiveParentCarrier(t *testing.T) {
 	const addr = "127.0.0.1:1080"
 	const jumper = "http://127.0.0.1:1"
-	requireRejection := func(t *testing.T, cfg Config, carrier string) {
+	requireRejection := func(t *testing.T, cfg Config, want string) {
 		t.Helper()
 		svc, err := New(cfg)
 		if svc != nil {
 			t.Cleanup(svc.Stop)
 		}
-		if svc != nil || err == nil || !strings.Contains(err.Error(), `parent transport "`+carrier+`"`) {
-			t.Fatalf("SPS startup error = %v, want jumper rejection for %q", err, carrier)
+		if svc != nil || err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(want)) {
+			t.Fatalf("SPS startup error = %v, want error containing %q", err, want)
 		}
 	}
 	for _, tc := range []struct {
@@ -122,8 +142,8 @@ func TestSPSJumperEffectiveParentCarrier(t *testing.T) {
 		{"tls-overrides", "kcp", "https://" + addr, "", false},
 		{"native-h2", "tcps", "h2://" + addr + "?parent-type=quic", "", false},
 		{"native-h2c", "tcp", "h2c://" + addr + "?parent-type=tcps", "", false},
-		{"forced-http-flag", "tcp", "h2c://" + addr + "?parent-type=tcps", "tcps", true},
-		{"forced-http-query", "tcp", "h2c://" + addr + "?parent-type=tcps&luminati=1", "tcps", false},
+		{"forced-http-flag", "tcp", "h2c://" + addr + "?parent-type=tcps", "luminati", true},
+		{"forced-http-query", "tcp", "h2c://" + addr + "?parent-type=tcps&luminati=1", "luminati", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{

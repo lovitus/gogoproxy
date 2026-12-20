@@ -80,7 +80,7 @@ func init() {
 	durationSecondsFlag(f, "udp-gc", 2*time.Minute, "SOCKS5 UDP idle timeout after outstanding datagrams finish (bare values are seconds)")
 	f.BoolP("redir", "", false, "transparent proxy mode using Linux SO_ORIGINAL_DST")
 	f.BoolP("sniff-domain", "", false, "sniff HTTP Host or TLS SNI for traffic reporting")
-	f.BoolP("luminati", "", false, "force SPS upstream to use HTTP CONNECT mode for Luminati/Bright Data style HTTP parents")
+	f.BoolP("luminati", "", false, "unsupported Luminati/Bright Data vendor mode; returns an error")
 	f.BoolP("disable-http", "", false, "disable HTTP protocol")
 	f.BoolP("disable-socks", "", false, "disable SOCKS5 protocol")
 	f.BoolP("disable-ss", "", false, "disable Shadowsocks protocol")

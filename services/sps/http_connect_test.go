@@ -68,33 +68,16 @@ func TestSPSHTTPConnectViaHTTPParentSendsSingleConnect(t *testing.T) {
 	}
 }
 
-func TestSPSLuminatiForcesHTTPParentForSOCKSClient(t *testing.T) {
-	parentAddr, connectCount := startConnectEchoParent(t)
-	svc := startTestSPS(t, Config{
+func TestSPSLuminatiModeIsRejectedBeforeListening(t *testing.T) {
+	_, err := New(Config{
 		LocalAddrs:  []string{"127.0.0.1:0"},
 		LocalType:   "tcp",
-		ParentAddrs: []string{parentAddr},
 		ParentType:  "tcp",
 		ParentProto: "socks",
 		Luminati:    true,
-		Timeout:     2 * time.Second,
 	})
-	conn := dialTestSPS(t, svc)
-	defer conn.Close()
-
-	writeSocksConnect(t, conn, "example.com", 443)
-	if _, err := conn.Write([]byte("ping")); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(conn, buf); err != nil {
-		t.Fatal(err)
-	}
-	if string(buf) != "ping" {
-		t.Fatalf("echo = %q", string(buf))
-	}
-	if got := atomic.LoadInt64(connectCount); got != 1 {
-		t.Fatalf("parent CONNECT count = %d, want 1", got)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "luminati") || !strings.Contains(strings.ToLower(err.Error()), "unsupported") {
+		t.Fatalf("New() error = %v, want an explicit unsupported luminati error", err)
 	}
 }
 
