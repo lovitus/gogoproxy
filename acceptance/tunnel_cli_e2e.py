@@ -4819,7 +4819,7 @@ async def callback_quota_case(binary, work, args, port, api_port, origins, secre
     return None if rejected is not None else tuple(observations)
 
 
-async def callback_quotas(binaries, work):
+async def callback_quotas(binaries, work, scope):
     secret = secrets.token_hex(16)
     for name, contents in (
         ("quota-funded", f"member:{secret}:3:0:\nplain:{secret}:0:0:\n"),
@@ -4924,6 +4924,8 @@ async def callback_quotas(binaries, work):
                         report(f"callbacks.quota.{mode}.L.{step}.wire", "INFO",
                                "http-429-observed-native-close-static-only")
                 report(stage, "LIMIT", "free-cli-option-unavailable-no-runtime-pair")
+                if scope != "supported":
+                    failed = True
             elif "failed" in reference_flags or local_status != "ok":
                 report(stage, "BLOCKED", "reference-or-candidate-control-incomplete")
             elif upstream is None:
@@ -4954,7 +4956,7 @@ async def callback_suite(binaries, work, scope):
         return 1
 
     failed = 0
-    failed |= await observe("callbacks.quota", callback_quotas(binaries, work))
+    failed |= await observe("callbacks.quota", callback_quotas(binaries, work, scope))
     failed |= await observe("callbacks.optional-auth", optional_auth_interop(binaries, work, scope))
     candidate = binaries["L"]
     prefix = Path(work) / "callback"
