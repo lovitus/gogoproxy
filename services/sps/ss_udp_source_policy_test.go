@@ -234,7 +234,7 @@ func TestSSUDPWildcardPreservesEachIngress(t *testing.T) {
 func startSSUDPPolicyClient(t *testing.T, cfg Config) (net.PacketConn, *net.UDPAddr) {
 	t.Helper()
 	if len(cfg.LocalAddrs) == 0 {
-		cfg.LocalAddrs = []string{freeTCPAddr(t)}
+		cfg.LocalAddrs = []string{"127.0.0.1:0"}
 	}
 	cfg.LocalType = "tcp"
 	cfg.SSMethod, cfg.SSKey = "aes-256-cfb", "test-source-policy"

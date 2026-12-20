@@ -55,6 +55,27 @@ func testNativeClientControlOrder(t *testing.T, mode string) {
 		}
 		return l
 	}
+	listenPair := func() (*net.TCPListener, net.PacketConn) {
+		t.Helper()
+		for range 100 {
+			tcpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				continue
+			}
+			packet, err := net.ListenPacket("udp4", tcpListener.Addr().String())
+			if err == nil {
+				if err := tcpListener.SetDeadline(deadline); err != nil {
+					_ = tcpListener.Close()
+					_ = packet.Close()
+					t.Fatal(err)
+				}
+				return tcpListener, packet
+			}
+			_ = tcpListener.Close()
+		}
+		t.Fatal("could not reserve a TCP and UDP bridge port pair")
+		return nil, nil
+	}
 	accepted := func(conn *net.TCPConn, err error) *net.TCPConn {
 		t.Helper()
 		if err != nil {
@@ -95,7 +116,14 @@ func testNativeClientControlOrder(t *testing.T, mode string) {
 		}
 	}
 
-	bridge, originA, originB, relay := listen(), listen(), listen(), listen()
+	bridge, bridgeDiscovery := listenPair()
+	t.Cleanup(func() { _ = bridge.Close() })
+	t.Cleanup(func() {
+		if bridgeDiscovery != nil {
+			_ = bridgeDiscovery.Close()
+		}
+	})
+	originA, originB, relay := listen(), listen(), listen()
 	sessionCount := 1
 	if mode == "cross-registration" {
 		sessionCount = 2
@@ -174,10 +202,8 @@ func testNativeClientControlOrder(t *testing.T, mode string) {
 	}
 	startDiscovery := func() {
 		t.Helper()
-		packet, err := net.ListenPacket("udp4", bridge.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
+		packet := bridgeDiscovery
+		bridgeDiscovery = nil
 		discovery, err := NewBridge(BridgeConfig{ListenAddr: bridge.Addr().String(), P2P: true})
 		if err != nil {
 			packet.Close()
