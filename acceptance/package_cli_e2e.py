@@ -49,9 +49,12 @@ class PortCollision(Failure):
 
 
 def certificate(binary, work, env, prefix, name):
-    subprocess.run([binary, "keygen", "-C", prefix, "-n", name], cwd=work, env=env,
+    ca_prefix = prefix.with_name(prefix.name + "-ca")
+    subprocess.run([binary, "keygen", "-C", ca_prefix, "-n", name + " CA"], cwd=work, env=env,
                    timeout=10, check=True, capture_output=True)
-    return prefix.with_suffix(".crt"), prefix.with_suffix(".key")
+    subprocess.run([binary, "keygen", "--sign", "--ca", ca_prefix, "-C", prefix, "-n", name],
+                   cwd=work, env=env, timeout=10, check=True, capture_output=True)
+    return prefix.with_suffix(".crt"), prefix.with_suffix(".key"), ca_prefix.with_suffix(".crt")
 
 
 @contextmanager
@@ -264,9 +267,9 @@ async def exercise(installed, work, env):
     if (target.scheme != "https" or not ipaddress.ip_address(target.hostname).is_loopback
             or host["upstream"] != target.netloc or bind.scheme != "http"):
         raise Failure("sample-origin-configuration")
-    cert, key = certificate(binary, work, env, work / "sample-origin", target.hostname)
+    cert, key, ca = certificate(binary, work, env, work / "sample-origin", target.hostname)
     with https_origin((target.hostname, target.port or 443), cert, key) as origin:
-        async with foreground(binary, installed, {**env, "SSL_CERT_FILE": str(cert)}, *SAMPLE_ARGS) as proc:
+        async with foreground(binary, installed, {**env, "SSL_CERT_FILE": str(ca)}, *SAMPLE_ARGS) as proc:
             port = await listeners(proc)
             uri = "/package/item%2Fsub?q=a%2Bb"
             exchange(origin, port, uri, host=bind.netloc, method="POST", body=secrets.token_bytes(64),
@@ -922,10 +925,10 @@ async def mirror_routes(binary, work, env, origin, trust):
 
 
 async def mirror(binary, work, env):
-    origin_cert, origin_key = certificate(binary, work, env, work / "mirror-origin", "localhost")
-    front_cert, _ = certificate(binary, work, env, work / "frontend", LOOPBACK)
-    trust = ssl.create_default_context(cafile=str(front_cert))
-    env = {**env, "SSL_CERT_FILE": str(origin_cert)}
+    origin_cert, origin_key, origin_ca = certificate(binary, work, env, work / "mirror-origin", "localhost")
+    front_cert, _, front_ca = certificate(binary, work, env, work / "frontend", LOOPBACK)
+    trust = ssl.create_default_context(cafile=str(front_ca))
+    env = {**env, "SSL_CERT_FILE": str(origin_ca)}
     try:
         with https_origin((LOOPBACK, 0), origin_cert, origin_key) as origin:
             routes_passed = await mirror_routes(binary, work, env, origin, trust)
