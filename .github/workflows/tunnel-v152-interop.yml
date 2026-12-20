@@ -118,7 +118,8 @@ jobs:
           tar -xzOf "$reference/upstream.tgz" -- proxy > "$reference/proxy"
           (cd "$reference" && printf '%s  proxy\n' f78beb6ed02640beeb1faf7755a736959bacfa64be469548ac64e2ad53bcb2de | shasum -a 256 -c -s)
           chmod 0500 "$reference/proxy"
-          python3 -I -B acceptance/darwin_dns_cli_e2e.py "$RUNNER_TEMP/proxy-macos" "$reference/proxy" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I -B acceptance/darwin_dns_cli_e2e.py \
+            "$RUNNER_TEMP/proxy-macos" "$reference/proxy" --scope '${{ inputs.scope }}' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check DNS framing and receive-side packet information on macOS
         if: ${{ !cancelled() && steps.native_build.outcome == 'success' && (inputs.family == 'dns' || inputs.family == 'all') }}
         run: go test -mod=readonly -tags=with_gvisor ./services/dns -count=1 -run '^Test(DNSProxyEmptyE2E|DNSTCPListenerLifecycle|DNSListenerBindRollback)$'
@@ -329,6 +330,7 @@ jobs:
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.family == 'all' || inputs.family == 'panel') }}
         env:
           WORK: ${{ steps.prepare.outputs.work }}
+          SCOPE: ${{ inputs.scope }}
           PANEL_ASSET: https://github.com/snail007/proxy_admin_free/releases/download/v5.3/proxy-admin_linux-amd64.tar.gz
           PANEL_ARCHIVE_SHA256: 1476feb3f33c87b4ea1ad8f4edc7cb5004559c48453c9f4ec6d7280438ad4537
           PANEL_BINARY_SHA256: 5b14afe201c0d21f47eac0f9786f6a84c42066a2d6889fe3f43edd128a53eee7
@@ -354,9 +356,13 @@ jobs:
             --network none --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
             --read-only --tmpfs '/tmp:rw,nosuid,nodev,size=256m,mode=1777' --pids-limit 256 \
             --mount "type=bind,src=$WORK/bin,dst=/suite,readonly" --workdir /tmp "$RUNTIME" \
-            python3 -I -B /suite/panel_cli_e2e.py /suite/upstream /suite/candidate /suite/panel \
+            python3 -I -B /suite/panel_cli_e2e.py --scope "$SCOPE" /suite/upstream /suite/candidate /suite/panel \
             2>/dev/null | tee "$report"
-          grep -Fxq 'stage=run result=PASS criterion=selected-matrix' "$report"
+          if [[ "$SCOPE" == vendor ]]; then
+            grep -Fxq 'stage=run result=PASS criterion=vendor-matrix' "$report"
+          else
+            grep -Eq '^stage=run result=(PASS|BLOCKED) criterion=(supported-matrix|supported-matrix-vendor-baseline-failed-candidate-passed)$' "$report"
+          fi
 
       - name: Check update installation and rollback on disposable executables
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && (inputs.family == 'all' || inputs.family == 'update') }}

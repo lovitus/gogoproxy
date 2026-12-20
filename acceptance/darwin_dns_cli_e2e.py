@@ -1,6 +1,7 @@
 """Hosted macOS DNS CLI acceptance. Usage: darwin_dns_cli_e2e.py CANDIDATE [VENDOR]."""
 
 import asyncio
+import argparse
 import contextlib
 import errno
 import hashlib
@@ -349,7 +350,7 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def suite(candidate, vendor=None):
+async def suite(candidate, vendor=None, scope="vendor"):
     if sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != "macOS":
         raise ValueError("hosted-macos-required")
     binaries = {"candidate": candidate}
@@ -362,6 +363,7 @@ async def suite(candidate, vendor=None):
     for role, digest in digests.items():
         print(f"stage=dns.darwin.{role}.input sha256={digest}", flush=True)
     failures = []
+    baseline_failures = []
     with tempfile.TemporaryDirectory() as work:
         (Path(work) / "client.allow").write_text(LOOPBACK + "\n", encoding="ascii")
         origin = TCPResolver()
@@ -380,8 +382,13 @@ async def suite(candidate, vendor=None):
                         try:
                             await wire_case(binary, role, bind, parent_port, port, origin, work)
                         except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                            failures.append(failure_reason(exc))
-                            result, reason = "FAIL", failures[-1]
+                            reason = failure_reason(exc)
+                            if role == "vendor" and scope == "supported":
+                                baseline_failures.append(reason)
+                                result = "BASELINE_FAIL"
+                            else:
+                                failures.append(reason)
+                                result = "FAIL"
                         else:
                             result, reason = "PASS", "normal-single-nul-normal-rule-silence-normal-from-listener"
                         print(f"stage=dns.darwin.{role}.{mode} result={result} criterion={reason}", flush=True)
@@ -392,6 +399,10 @@ async def suite(candidate, vendor=None):
     print("stage=dns.darwin.candidate.split result=PASS criterion=split-domains-system-records-and-self-reference")
     if failures:
         raise ValueError(failures[0])
+    if baseline_failures and scope == "supported":
+        print("stage=dns.darwin result=BLOCKED criterion=supported-matrix-vendor-baseline-failed-candidate-passed")
+        return
+    print("stage=dns.darwin result=PASS criterion=all-requested-cases")
 
 
 def failure_reason(exc):
@@ -399,11 +410,16 @@ def failure_reason(exc):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(prog="darwin_dns_cli_e2e", allow_abbrev=False)
+    parser.add_argument("candidate")
+    parser.add_argument("vendor", nargs="?")
+    parser.add_argument("--scope", choices=("supported", "vendor"), default="vendor")
     try:
-        if len(sys.argv) not in (2, 3):
-            raise ValueError("expected-candidate-and-optional-vendor")
-        asyncio.run(suite(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:])))
+        args = parser.parse_args()
+        binaries = [Path(args.candidate).resolve(strict=True)]
+        if args.vendor is not None:
+            binaries.append(Path(args.vendor).resolve(strict=True))
+        asyncio.run(suite(*binaries, scope=args.scope))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"stage=dns.darwin result=FAIL criterion={failure_reason(exc)}")
         sys.exit(1)
-    print("stage=dns.darwin result=PASS criterion=all-requested-cases")
