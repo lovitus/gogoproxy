@@ -787,7 +787,7 @@ async def authority_requests(binary, work, env, origin):
         port = await listeners(proc)
         cases = (
             ("bare-authority", port, "/item", {"host": bare, "origin_path": "/bare/item"}),
-            ("authority-case", port, "/item", {"host": bare.lower(), "status": 400}),
+            ("authority-case", port, "/item", {"host": bare.lower(), "origin_path": "/bare/item"}),
             ("authority-added-default-port", port, "/item", {"host": bare + ":80", "status": 400}),
             ("explicit-authority", port, "/item", {"host": explicit, "origin_path": "/explicit/item"}),
             ("authority-omitted-default-port", port, "/item", {"host": LOOPBACK, "status": 400}),
