@@ -76,9 +76,10 @@ func (r *Reachability) DecideContext(ctx context.Context, target, outgoing strin
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.used = now
-	// v15.2 sends the first connection upstream. A registered host with no
-	// recent failed observation is eligible for a direct connection.
-	if !known || now.Sub(entry.checked) < observationLifetime && entry.failure >= entry.success {
+	// v15.2 sends the first connection upstream. A registered host with a
+	// recent successful observation is eligible for a direct connection.
+	// Expired observations must fail closed until a new probe confirms them.
+	if !known || now.Sub(entry.checked) >= observationLifetime || entry.failure >= entry.success {
 		return DecisionProxy
 	}
 	return DecisionDirect
