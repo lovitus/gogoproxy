@@ -286,7 +286,16 @@ func (p *Puncher) Punch(peerAddr string, timeout time.Duration) (*Conn, error) {
 	// Send pings until we get a pong back (or timeout).
 	conn.SetDeadline(deadline) //nolint:errcheck
 	stop := make(chan struct{})
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stopPings := func() {
+		stopOnce.Do(func() {
+			close(stop)
+			<-done
+		})
+	}
 	go func() {
+		defer close(done)
 		for time.Now().Before(deadline) {
 			select {
 			case <-stop:
@@ -301,7 +310,7 @@ func (p *Puncher) Punch(peerAddr string, timeout time.Duration) (*Conn, error) {
 			}
 		}
 	}()
-	defer close(stop)
+	defer stopPings()
 
 	buf := make([]byte, 64)
 	for {
@@ -315,11 +324,13 @@ func (p *Puncher) Punch(peerAddr string, timeout time.Duration) (*Conn, error) {
 		msg := buf[:n]
 		if string(msg) == string(ping) {
 			// Acknowledge
-			conn.WriteToUDP(pong, raddr)  //nolint:errcheck
+			conn.WriteToUDP(pong, raddr) //nolint:errcheck
+			stopPings()
 			conn.SetDeadline(time.Time{}) //nolint:errcheck
 			return &Conn{UDPConn: conn, remote: raddr}, nil
 		}
 		if string(msg) == string(pong) {
+			stopPings()
 			conn.SetDeadline(time.Time{}) //nolint:errcheck
 			return &Conn{UDPConn: conn, remote: raddr}, nil
 		}
