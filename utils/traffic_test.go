@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,5 +126,69 @@ func TestTrafficCounterFastGlobalRetainsFailedBatchForRetry(t *testing.T) {
 	case <-got:
 	case <-time.After(time.Second):
 		t.Fatalf("failed traffic batch was not retried, callback calls=%d", calls.Load())
+	}
+}
+
+func TestTrafficCounterFastGlobalRequeuePreservesReportsFinishedDuringPost(t *testing.T) {
+	var calls atomic.Int32
+	var total atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	second := make(chan struct{})
+	var secondOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		var body []map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if call == 1 {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		for _, row := range body {
+			total.Add(int64(row["bytes"].(float64)))
+		}
+		secondOnce.Do(func() { close(second) })
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	for i := 1; i <= maxGlobalTrafficBatch+1; i++ {
+		c := NewTrafficCounter(TrafficReport{URL: srv.URL, Service: "http"}, "fast", time.Hour, true)
+		c.Add(int64(i))
+		c.Finish(0)
+	}
+	done := make(chan struct{})
+	go func() {
+		FlushGlobalTraffic(srv.URL, "")
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first batch was not posted")
+	}
+	extra := NewTrafficCounter(TrafficReport{URL: srv.URL, Service: "http"}, "fast", time.Hour, true)
+	extra.Add(maxGlobalTrafficBatch + 2)
+	extra.Finish(0)
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("initial flush did not finish")
+	}
+	FlushGlobalTraffic(srv.URL, "")
+	select {
+	case <-second:
+	case <-time.After(time.Second):
+		t.Fatal("requeued batch was not posted")
+	}
+	want := int64((maxGlobalTrafficBatch+1)*(maxGlobalTrafficBatch+2)/2 + maxGlobalTrafficBatch + 2)
+	if got := total.Load(); got != want {
+		t.Fatalf("reported bytes = %d, want %d across retry", got, want)
 	}
 }

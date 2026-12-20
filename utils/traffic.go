@@ -278,7 +278,10 @@ func (b *globalTrafficBatcher) flush() {
 		globalTraffic.Unlock()
 		return
 	}
-	batch := b.finished
+	// Detach the batch from the shared queue before doing any network I/O.
+	// This also prevents retry bookkeeping from reusing the queue's backing
+	// array while connection handlers append new reports concurrently.
+	batch := append([]TrafficReport(nil), b.finished...)
 	b.finished = nil
 	for c := range b.active {
 		if n := atomic.SwapInt64(&c.bytes, 0); n > 0 {
@@ -294,9 +297,11 @@ func (b *globalTrafficBatcher) flush() {
 			// Keep every report that was not acknowledged with 204. The
 			// callback may be temporarily unavailable, and dropping this
 			// batch would permanently under-report traffic.
+			retry := make([]TrafficReport, 0, len(batch))
+			retry = append(retry, batch[:size]...)
+			retry = append(retry, batch[size:]...)
 			globalTraffic.Lock()
-			b.finished = append(batch[:size], b.finished...)
-			b.finished = append(b.finished, batch[size:]...)
+			b.finished = append(retry, b.finished...)
 			globalTraffic.Unlock()
 			b.resetTimer()
 			return
