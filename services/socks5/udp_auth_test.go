@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -168,6 +169,12 @@ func TestSocksUDPIntelligentRetryChargesActualWrites(t *testing.T) {
 	reply := []byte("parent reply")
 	for _, scenario := range []string{directTimeout, directBindFailed, parentRefused, frameTooLarge, idleBeforeWrite, closedAfterWrite} {
 		t.Run(scenario, func(t *testing.T) {
+			if scenario == frameTooLarge && runtime.GOOS == "darwin" {
+				// Darwin rejects the client-side UDP datagram before it reaches the
+				// proxy at sizes that are valid under the RFC 1928 relay limit. The
+				// same framing path is exercised by the Linux hosted test.
+				t.Skip("Darwin UDP socket limit prevents sending the framing-boundary datagram")
+			}
 			rate, size := 1024, 2048
 			network, bind := "udp4", "127.0.0.1:0"
 			switch scenario {
