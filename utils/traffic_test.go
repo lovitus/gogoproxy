@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,5 +90,40 @@ func TestTrafficCounterFastGlobalPostsBatch(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("traffic batch not received")
+	}
+}
+
+func TestTrafficCounterFastGlobalRetainsFailedBatchForRetry(t *testing.T) {
+	var calls atomic.Int32
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		if call == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var body []map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if len(body) != 1 || body[0]["bytes"].(float64) != 11 {
+			t.Errorf("retry batch = %#v, want one bytes=11 report", body)
+		}
+		got <- "delivered"
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := NewTrafficCounter(TrafficReport{URL: srv.URL, Service: "http"}, "fast", time.Hour, true)
+	c.Add(11)
+	c.Finish(0)
+	FlushGlobalTraffic(srv.URL, "")
+	FlushGlobalTraffic(srv.URL, "")
+
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatalf("failed traffic batch was not retried, callback calls=%d", calls.Load())
 	}
 }

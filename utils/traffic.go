@@ -42,21 +42,21 @@ type TrafficReport struct {
 }
 
 type TrafficCounter struct {
-	report     TrafficReport
-	mode       string
-	interval   time.Duration
-	batcher    *globalTrafficBatcher
-	bytes      int64
-	stop       chan struct{}
-	done       chan struct{}
-	once       sync.Once
+	report   TrafficReport
+	mode     string
+	interval time.Duration
+	batcher  *globalTrafficBatcher
+	bytes    int64
+	stop     chan struct{}
+	done     chan struct{}
+	once     sync.Once
 }
 
 func NewTrafficCounter(report TrafficReport, mode string, interval time.Duration, fastGlobal bool) *TrafficCounter {
 	c := &TrafficCounter{
-		report:     report,
-		mode:       strings.ToLower(strings.TrimSpace(mode)),
-		interval:   interval,
+		report:   report,
+		mode:     strings.ToLower(strings.TrimSpace(mode)),
+		interval: interval,
 	}
 	if c.interval <= 0 {
 		c.interval = 5 * time.Second
@@ -290,9 +290,23 @@ func (b *globalTrafficBatcher) flush() {
 	globalTraffic.Unlock()
 	for len(batch) > 0 {
 		size := min(len(batch), maxGlobalTrafficBatch)
-		b.post(batch[:size])
+		if !b.post(batch[:size]) {
+			// Keep every report that was not acknowledged with 204. The
+			// callback may be temporarily unavailable, and dropping this
+			// batch would permanently under-report traffic.
+			globalTraffic.Lock()
+			b.finished = append(batch[:size], b.finished...)
+			b.finished = append(b.finished, batch[size:]...)
+			globalTraffic.Unlock()
+			b.resetTimer()
+			return
+		}
 		batch = batch[size:]
 	}
+	b.resetTimer()
+}
+
+func (b *globalTrafficBatcher) resetTimer() {
 	globalTraffic.Lock()
 	defer globalTraffic.Unlock()
 	if len(b.active) == 0 && len(b.finished) == 0 {
@@ -304,7 +318,7 @@ func (b *globalTrafficBatcher) flush() {
 	}
 }
 
-func (b *globalTrafficBatcher) post(batch []TrafficReport) {
+func (b *globalTrafficBatcher) post(batch []TrafficReport) bool {
 	body := make([]map[string]any, 0, len(batch))
 	for _, r := range batch {
 		body = append(body, r.object())
@@ -312,23 +326,25 @@ func (b *globalTrafficBatcher) post(batch []TrafficReport) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		Warn("traffic batch marshal: %v", err)
-		return
+		return false
 	}
 	req, err := http.NewRequest(http.MethodPost, b.key.url, bytes.NewReader(data))
 	if err != nil {
 		Warn("invalid traffic report URL")
-		return
+		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.client.Do(req)
 	if err != nil {
 		Warn("traffic report: %v", callbackTransportError(err))
-		return
+		return false
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		Warn("traffic report status: %d", resp.StatusCode)
+		return false
 	}
+	return true
 }
 
 func ConnAddr(c net.Conn, local bool) string {
