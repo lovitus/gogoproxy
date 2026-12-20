@@ -369,6 +369,20 @@ func (s *Service) Stop() {
 	s.stopLocked()
 }
 
+// ListenerAddrs returns the addresses currently bound by the service.
+// A copy is returned so callers cannot mutate the service's listener state.
+func (s *Service) ListenerAddrs() []string {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	addrs := make([]string, 0, len(s.lners))
+	for _, listener := range s.lners {
+		if listener != nil {
+			addrs = append(addrs, listener.Addr().String())
+		}
+	}
+	return addrs
+}
+
 func (s *Service) stopLocked() {
 	if s.stopped {
 		return

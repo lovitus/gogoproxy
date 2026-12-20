@@ -347,9 +347,8 @@ func TestSPSShadowsocksUDPViaSocksParent(t *testing.T) {
 
 func runSPSShadowsocksUDPViaSocksParentServer(t *testing.T) {
 	parentAddr := startSocks5UDPParent(t)
-	addr := freeTCPAddr(t)
 	svc, err := New(Config{
-		LocalAddrs:   []string{addr},
+		LocalAddrs:   []string{"127.0.0.1:0"},
 		LocalType:    "tcp",
 		ParentAddrs:  []string{parentAddr},
 		ParentProto:  "socks",
@@ -367,7 +366,10 @@ func runSPSShadowsocksUDPViaSocksParentServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer svc.Stop()
-	fmt.Fprintln(os.Stdout, addr)
+	if len(svc.lners) != 1 {
+		t.Fatalf("SPS listeners = %d, want 1", len(svc.lners))
+	}
+	fmt.Fprintln(os.Stdout, svc.lners[0].Addr().String())
 	time.Sleep(10 * time.Second)
 }
 
@@ -482,9 +484,8 @@ func freeTCPAddr(t *testing.T) string {
 
 func startSocks5UDPParent(t *testing.T) string {
 	t.Helper()
-	addr := freeTCPAddr(t)
 	svc, err := svcsocks5.New(svcsocks5.Config{
-		LocalAddrs: []string{addr},
+		LocalAddrs: []string{"127.0.0.1:0"},
 		LocalType:  "tcp",
 		UDPEnabled: true,
 		Timeout:    2 * time.Second,
@@ -498,5 +499,9 @@ func startSocks5UDPParent(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(svc.Stop)
-	return addr
+	addrs := svc.ListenerAddrs()
+	if len(addrs) != 1 {
+		t.Fatalf("SOCKS5 listeners = %d, want 1", len(addrs))
+	}
+	return addrs[0]
 }
