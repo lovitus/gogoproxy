@@ -89,6 +89,23 @@ func TestDNSTCPListenerLifecycle(t *testing.T) {
 func TestDNSListenerBindRollback(t *testing.T) {
 	for _, busy := range []string{"tcp", "udp"} {
 		t.Run(busy, func(t *testing.T) {
+			reservePair := func() (io.Closer, io.Closer, string) {
+				t.Helper()
+				for range 100 {
+					tcpListener, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						continue
+					}
+					address := tcpListener.Addr().String()
+					udpPacket, err := net.ListenPacket("udp4", address)
+					if err == nil {
+						return tcpListener, udpPacket, address
+					}
+					_ = tcpListener.Close()
+				}
+				t.Fatal("could not reserve a TCP and UDP port pair")
+				return nil, nil, ""
+			}
 			reserve := func(network, address string) (io.Closer, string) {
 				t.Helper()
 				if network == "tcp" {
@@ -106,8 +123,7 @@ func TestDNSListenerBindRollback(t *testing.T) {
 				t.Cleanup(func() { pc.Close() })
 				return pc, pc.LocalAddr().String()
 			}
-			firstTCP, firstAddress := reserve("tcp", "127.0.0.1:0")
-			firstUDP, _ := reserve("udp", firstAddress)
+			firstTCP, firstUDP, firstAddress := reservePair()
 			_, blocked := reserve(busy, "127.0.0.1:0")
 			firstTCP.Close()
 			firstUDP.Close()
