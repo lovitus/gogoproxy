@@ -293,7 +293,7 @@ func TestTCPRouteThroughMultiplexBridge(t *testing.T) {
 	defer cancel()
 
 	targetAddr := startTCPEcho(t, ctx)
-	bridgeAddr := freeTCPAddr(t)
+	bridgeAddr := freeTCPUDPAddr(t)
 	bridge, err := NewBridge(BridgeConfig{
 		ListenAddr: bridgeAddr,
 		LocalType:  "tcp",
@@ -366,7 +366,7 @@ func TestUDPRouteThroughMultiplexBridge(t *testing.T) {
 	defer cancel()
 
 	targetAddr := startUDPEcho(t, ctx)
-	bridgeAddr := freeTCPAddr(t)
+	bridgeAddr := freeTCPUDPAddr(t)
 	bridge, err := NewBridge(BridgeConfig{
 		ListenAddr: bridgeAddr,
 		LocalType:  "tcp",
@@ -438,7 +438,7 @@ func TestP2PTCPRouteThroughMultiplexBridge(t *testing.T) {
 	defer cancel()
 
 	targetAddr := startTCPEcho(t, ctx)
-	bridgeAddr := freeTCPAddr(t)
+	bridgeAddr := freeTCPUDPAddr(t)
 	bridge, err := NewBridge(BridgeConfig{
 		ListenAddr: bridgeAddr,
 		LocalType:  "tcp",
@@ -518,7 +518,7 @@ func TestP2PUDPRouteThroughMultiplexBridge(t *testing.T) {
 	defer cancel()
 
 	targetAddr := startUDPEcho(t, ctx)
-	bridgeAddr := freeTCPAddr(t)
+	bridgeAddr := freeTCPUDPAddr(t)
 	bridge, err := NewBridge(BridgeConfig{
 		ListenAddr: bridgeAddr,
 		LocalType:  "tcp",
@@ -597,7 +597,7 @@ func TestP2PFallsBackWhenClientDisabled(t *testing.T) {
 	defer cancel()
 
 	targetAddr := startTCPEcho(t, ctx)
-	bridgeAddr := freeTCPAddr(t)
+	bridgeAddr := freeTCPUDPAddr(t)
 	bridge, err := NewBridge(BridgeConfig{
 		ListenAddr: bridgeAddr,
 		LocalType:  "tcp",
@@ -738,6 +738,25 @@ func freeTCPAddr(t *testing.T) string {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	return addr
+}
+
+func freeTCPUDPAddr(t *testing.T) string {
+	t.Helper()
+	for range 8 {
+		tcp, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("free TCP/UDP addr: %v", err)
+		}
+		addr := tcp.Addr().String()
+		udp, err := net.ListenPacket("udp", addr)
+		_ = tcp.Close()
+		if err == nil {
+			_ = udp.Close()
+			return addr
+		}
+	}
+	t.Fatalf("free TCP/UDP addr: unable to reserve a shared port")
+	return ""
 }
 
 func freeUDPAddr(t *testing.T) string {

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xtaci/smux"
@@ -97,20 +98,35 @@ func (b *Bridge) Start(ctx context.Context) error {
 		KCPConfig:  b.cfg.KCPConfig,
 		Timeout:    b.cfg.Timeout,
 	}
-	ln, err := b.listenTransport(ctx, lOpts)
-	if err != nil {
-		return fmt.Errorf("bridge listen %s: %w", b.cfg.ListenAddr, err)
-	}
 	var discovery net.PacketConn
-	if b.cfg.P2P {
-		addr, err := discoveryAddress(ln.Addr().String(), b.cfg.P2PPort)
-		if err == nil && (ln.Addr().Network() != "udp" || addr != ln.Addr().String()) {
-			discovery, err = (&net.ListenConfig{}).ListenPacket(ctx, "udp", addr)
-		}
+	var ln net.Listener
+	var err error
+	for attempt := 0; ; attempt++ {
+		ln, err = b.listenTransport(ctx, lOpts)
 		if err != nil {
-			_ = ln.Close()
-			return fmt.Errorf("bridge P2P discovery: %w", err)
+			return fmt.Errorf("bridge listen %s: %w", b.cfg.ListenAddr, err)
 		}
+		if !b.cfg.P2P {
+			break
+		}
+		addr, addrErr := discoveryAddress(ln.Addr().String(), b.cfg.P2PPort)
+		if addrErr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("bridge P2P discovery: %w", addrErr)
+		}
+		if ln.Addr().Network() == "udp" && addr == ln.Addr().String() {
+			break
+		}
+		discovery, err = (&net.ListenConfig{}).ListenPacket(ctx, "udp", addr)
+		if err == nil {
+			break
+		}
+		_ = ln.Close()
+		discovery = nil
+		if b.cfg.P2PPort == "" && ephemeralListenPort(b.cfg.ListenAddr) && errors.Is(err, syscall.EADDRINUSE) && attempt < 15 {
+			continue
+		}
+		return fmt.Errorf("bridge P2P discovery: %w", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	b.ln = ln
@@ -119,6 +135,11 @@ func (b *Bridge) Start(ctx context.Context) error {
 	utils.Info("tunnel bridge listening on %s", ln.Addr())
 	go b.acceptLoop(ctx, cancel, ln, discovery)
 	return nil
+}
+
+func ephemeralListenPort(address string) bool {
+	_, port, err := net.SplitHostPort(address)
+	return err == nil && (port == "" || port == "0")
 }
 
 func (b *Bridge) Stop() {
@@ -1142,4 +1163,3 @@ func parseP2PRequest(line string) (proto string, conv uint32, serverAddr string,
 	targetAddr, err = decodeP2PField(parts[4])
 	return
 }
-

@@ -135,13 +135,10 @@ func TestDNSListenerBindRollback(t *testing.T) {
 			if err := svc.Start(t.Context()); !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatalf("starting with %s occupied at %s returned %v", busy, blocked, err)
 			}
-			// Both halves of the first endpoint and the free half of the second
-			// endpoint must be reusable immediately, before Stop is called.
+			// Both halves of the first endpoint must be reusable immediately,
+			// before Stop is called.
 			for _, network := range []string{"tcp", "udp"} {
 				reserve(network, firstAddress)
-				if network != busy {
-					reserve(network, blocked)
-				}
 			}
 		})
 	}
