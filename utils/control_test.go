@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -259,5 +260,65 @@ func TestControlRevokesReportedIDAfterClientDisconnects(t *testing.T) {
 	}
 	if err := fresh.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatalf("unreported connection closed: %v", err)
+	}
+}
+
+func TestControlUserRevocationDoesNotCloseConnectionAddedAfterSnapshot(t *testing.T) {
+	posted := make(chan struct{})
+	release := make(chan struct{})
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		close(posted)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{"user": "alice"})
+	}))
+	defer control.Close()
+
+	m := NewControlManager(control.URL, time.Hour)
+	oldPeer, oldConn := net.Pipe()
+	defer oldPeer.Close()
+	defer oldConn.Close()
+	_, unregisterOld := m.Register(oldConn, "alice")
+	defer unregisterOld()
+
+	checkDone := make(chan struct{})
+	go func() {
+		m.check(t.Context())
+		close(checkDone)
+	}()
+	select {
+	case <-posted:
+	case <-time.After(time.Second):
+		t.Fatal("control request was not posted")
+	}
+
+	newPeer, newConn := net.Pipe()
+	defer newPeer.Close()
+	defer newConn.Close()
+	_, unregisterNew := m.Register(newConn, "alice")
+	defer unregisterNew()
+	close(release)
+
+	select {
+	case <-checkDone:
+	case <-time.After(time.Second):
+		t.Fatal("control check did not finish")
+	}
+
+	readClosed := func(conn net.Conn) bool {
+		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		var b [1]byte
+		_, err := conn.Read(b[:])
+		var timeout net.Error
+		return errors.Is(err, net.ErrClosed) || err == io.EOF || !errors.As(err, &timeout) || !timeout.Timeout()
+	}
+	if !readClosed(oldPeer) {
+		t.Fatal("connection present in the snapshot was not closed")
+	}
+	if readClosed(newPeer) {
+		t.Fatal("connection added after the snapshot was closed")
 	}
 }
