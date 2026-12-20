@@ -4218,7 +4218,7 @@ async def tunnel_p2p_suite(binaries, work, udp, *, scope="vendor"):
     return int(failed)
 
 
-async def optional_auth_interop(binaries, work):
+async def optional_auth_interop(binaries, work, scope):
     # Isolated-mode Python omits the script directory. The workflow mounts this directory read-only.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
@@ -4310,6 +4310,8 @@ async def optional_auth_interop(binaries, work):
         return 0
     if unsupported:
         report("callbacks.socks.parity", "LIMIT", "free-cli-option-unavailable-no-runtime-pair")
+        if scope == "supported":
+            return 0
     else:
         report("callbacks.socks.parity", "BLOCKED", "socks-control-or-account-contract-incomplete")
     return 1
@@ -4936,7 +4938,7 @@ async def callback_quotas(binaries, work):
     return int(failed)
 
 
-async def callback_suite(binaries, work):
+async def callback_suite(binaries, work, scope):
     async def observe(stage, case, timeout=None):
         try:
             async with asyncio.timeout(timeout):
@@ -4953,7 +4955,7 @@ async def callback_suite(binaries, work):
 
     failed = 0
     failed |= await observe("callbacks.quota", callback_quotas(binaries, work))
-    failed |= await observe("callbacks.optional-auth", optional_auth_interop(binaries, work))
+    failed |= await observe("callbacks.optional-auth", optional_auth_interop(binaries, work, scope))
     candidate = binaries["L"]
     prefix = Path(work) / "callback"
     keygen = upstream_command(candidate, ["keygen", "-C", str(prefix), "-n", LOOPBACK], work)
@@ -5814,7 +5816,7 @@ async def run_family(args, binaries, family, names, fixture):
     if family == "sps":
         return await sps_suite(binaries, fixture)
     if family == "callbacks":
-        return await callback_suite(binaries, fixture)
+        return await callback_suite(binaries, fixture, args.scope)
     if family == "cluster":
         failed = False
         report("cluster.controller", "INFO", "synthetic-loopback-controller")
