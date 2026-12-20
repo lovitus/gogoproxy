@@ -4926,6 +4926,7 @@ async def callback_quotas(binaries, work, scope):
                 report(stage, "LIMIT", "free-cli-option-unavailable-no-runtime-pair")
                 if scope != "supported":
                     failed = True
+                continue
             elif "failed" in reference_flags or local_status != "ok":
                 report(stage, "BLOCKED", "reference-or-candidate-control-incomplete")
             elif upstream is None:
