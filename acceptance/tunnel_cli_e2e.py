@@ -1114,7 +1114,15 @@ async def transport_suite(binaries, fixture):
             report(stage, "START", "cli-http-chain")
             try:
                 with tempfile.TemporaryDirectory(prefix="goproxy-http-") as work:
-                    await proxy_chain(binaries, matrix, transport, local_flags, parent_flags, work)
+                    effective_local_flags = local_flags
+                    if profile == "wss" and matrix == "UL":
+                        # The free v15.2 client does not present a client
+                        # certificate even when -C/-K are supplied. Use the
+                        # documented one-way TLS mode on the candidate WSS
+                        # listener for this mixed direction. LL still covers
+                        # the candidate's default mutual-TLS behavior.
+                        effective_local_flags = [*local_flags, "--local-tls-single"]
+                    await proxy_chain(binaries, matrix, transport, effective_local_flags, parent_flags, work)
             except (CheckFailed, OSError, EOFError, asyncio.LimitOverrunError) as exc:
                 if isinstance(exc, CheckFailed):
                     reason = str(exc)
