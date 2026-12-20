@@ -1681,11 +1681,14 @@ async def sticky_parent_case(candidate, work, service):
             await chain_exchange(roles, protocol, port, origin, survivor, False)
 
 
-async def forward_suite(binaries, fixture):
+async def forward_suite(binaries, fixture, *, scope):
+    vendor = scope == "vendor"
     failed = False
     for label in ("U", "L"):
-        failed |= await check_stage(f"forward.parent-probe.{label}", parent_probe_contract(binaries[label], fixture),
-                                    "quiet-single-parent-and-two-kcp-tcp-probes", baseline=label == "U", timeout=24)
+        result = await check_stage(f"forward.parent-probe.{label}", parent_probe_contract(binaries[label], fixture),
+                                   "quiet-single-parent-and-two-kcp-tcp-probes", baseline=label == "U", timeout=24)
+        if label == "L" or vendor:
+            failed |= result
     trusted, other = (Path(fixture) / name for name in ("quic-trusted", "quic-other"))
     cert_failed = 0
     for name, prefix in (("trusted", trusted), ("other", other)):
@@ -1716,6 +1719,8 @@ async def forward_suite(binaries, fixture):
             stage = f"forward.{method}.{label}"
             if label == "U" and unavailable:
                 report(stage, "LIMIT", "free-cli-rejects-load-balancing-flags")
+                if vendor:
+                    failed = True
                 continue
             try:
                 with tempfile.TemporaryDirectory(prefix="goproxy-lb-") as work:
@@ -1725,7 +1730,8 @@ async def forward_suite(binaries, fixture):
                 report(stage, "BASELINE_FAIL" if label == "U" else "FAIL", reason)
                 if reason in ("child-cleanup-deadline", "child-cleanup-failed"):
                     raise
-                failed = True
+                if label == "L" or vendor:
+                    failed = True
             else:
                 report(stage, "PASS", result)
     for profile, filename, flags, peer in (
@@ -1766,7 +1772,8 @@ async def forward_suite(binaries, fixture):
                     report(stage, "BASELINE_FAIL" if matrix == "UU" else "FAIL", reason)
                     if reason in ("child-cleanup-deadline", "child-cleanup-failed"):
                         raise
-                    failed = True
+                    if matrix == "LL" or vendor:
+                        failed = True
                 else:
                     report(stage, "PASS", "parent-before-direct" if profile == "overlap" else "learned-cross-port-route")
     for profile in ("udp-sources", "udp-empty-request", "udp-empty-reply"):
@@ -1785,7 +1792,8 @@ async def forward_suite(binaries, fixture):
                 report(stage, "BASELINE_FAIL" if matrix == "UU" else "FAIL", reason)
                 if reason in ("child-cleanup-deadline", "child-cleanup-failed"):
                     raise
-                failed = True
+                if matrix == "LL" or vendor:
+                    failed = True
                 if matrix == "UU":
                     baseline = False
             else:
@@ -5856,7 +5864,7 @@ async def run_family(args, binaries, family, names, fixture):
     if family == "redir":
         return await redirect_suite(binaries["L"], fixture)
     if family == "forward":
-        return await forward_suite(binaries, fixture)
+        return await forward_suite(binaries, fixture, scope=args.scope)
     if family == "transport":
         return await transport_suite(binaries, fixture)
     vendor = args.scope == "vendor"
