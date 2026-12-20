@@ -23,6 +23,17 @@ on:
         description: Require plaintext bridge transport for every selected family
         type: boolean
         default: false
+      candidate_source:
+        description: Candidate binary source
+        required: true
+        type: choice
+        options: [source, release]
+        default: source
+      release_tag:
+        description: Repository Release tag when candidate_source is release
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -156,6 +167,8 @@ jobs:
         env:
           NAMESPACE_ONLY: ${{ inputs.family == 'bind' || inputs.family == 'tun' }}
           SCOPE: ${{ inputs.scope }}
+          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           umask 077
@@ -185,9 +198,47 @@ jobs:
           fi
           criterion=candidate-dependencies
           go mod download >/dev/null 2>&1
-          criterion=candidate-build
-          GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath \
-            -tags=with_gvisor -ldflags='-s -w' -o "$work/bin/candidate" . >/dev/null 2>&1
+          case "$CANDIDATE_SOURCE" in
+            source)
+              criterion=candidate-build
+              GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath \
+                -tags=with_gvisor -ldflags='-s -w' -o "$work/bin/candidate" . >/dev/null 2>&1
+              candidate_release='source-build'
+              candidate_archive_sha=''
+              ;;
+            release)
+              if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
+                printf '%s\n' 'stage=prepare result=FAIL criterion=release-tag-input'
+                exit 2
+              fi
+              criterion=release-metadata
+              release_json=$(curl --fail --silent --show-error --location \
+                --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 \
+                --header 'Accept: application/vnd.github+json' \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+              release_url=$(jq -r '.assets[] | select(.name == "proxy-linux-amd64.tar.gz") | .browser_download_url' <<<"$release_json")
+              release_digest=$(jq -r '.assets[] | select(.name == "proxy-linux-amd64.tar.gz") | .digest' <<<"$release_json")
+              if [[ -z "$release_url" || -z "$release_digest" || "$release_digest" != sha256:* ]]; then
+                printf '%s\n' 'stage=prepare result=FAIL criterion=release-asset-metadata'
+                exit 1
+              fi
+              candidate_archive_sha=${release_digest#sha256:}
+              criterion=release-download
+              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --connect-timeout 15 --max-time 120 --max-redirs 5 \
+                --output "$work/candidate.tgz" "$release_url"
+              criterion=release-archive-digest
+              printf '%s  %s\n' "$candidate_archive_sha" "$work/candidate.tgz" | sha256sum --check --status
+              criterion=release-member
+              tar -xzOf "$work/candidate.tgz" -- proxy > "$work/bin/candidate"
+              candidate_release="$RELEASE_TAG"
+              ;;
+            *)
+              printf '%s\n' 'stage=prepare result=FAIL criterion=candidate-source-input'
+              exit 2
+              ;;
+          esac
+          chmod 0555 "$work/bin/candidate"
           criterion=harness-input
           install -m 0444 acceptance/tunnel_cli_e2e.py "$work/bin/tunnel_cli_e2e.py"
           install -m 0444 acceptance/package_cli_e2e.py "$work/bin/package_cli_e2e.py"
@@ -204,7 +255,8 @@ jobs:
               printf 'release=v15.2-free-linux-amd64\narchive_sha256=%s\nupstream_sha256=%s\nruntime=%s\n' \
                 "$ARCHIVE_SHA256" "$BINARY_SHA256" "$RUNTIME"
             fi
-            printf 'candidate_sha256=%s\nharness_sha256=%s\n' "$candidate_sha" "$harness_sha"
+            printf 'candidate_source=%s\ncandidate_release=%s\ncandidate_archive_sha256=%s\ncandidate_sha256=%s\nharness_sha256=%s\n' \
+              "$CANDIDATE_SOURCE" "$candidate_release" "$candidate_archive_sha" "$candidate_sha" "$harness_sha"
             printf 'package_harness_sha256=%s\n' "$(sha256sum "$work/bin/package_cli_e2e.py" | cut -d' ' -f1)"
             printf 'tun_harness_sha256=%s\n' "$(sha256sum "$work/bin/tun_cli_e2e.py" | cut -d' ' -f1)"
             printf 'update_harness_sha256=%s\n' "$(sha256sum "$work/bin/update_cli_e2e.py" | cut -d' ' -f1)"
