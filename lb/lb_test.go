@@ -118,6 +118,24 @@ func TestLoadSelectionWithLiveConnections(t *testing.T) {
 	}
 }
 
+func TestLeastTimeSelectsLowestObservedRTT(t *testing.T) {
+	b := New([]string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"}, LeastTime, false, false, time.Hour, time.Second)
+	defer b.Close()
+	for _, u := range b.upstreams {
+		u.SetAlive(true)
+	}
+	b.upstreams[0].SetRTT(80 * time.Millisecond)
+	b.upstreams[1].SetRTT(20 * time.Millisecond)
+	b.upstreams[2].SetRTT(50 * time.Millisecond)
+	if got := b.Select("client", "target"); got != b.upstreams[1] {
+		t.Fatalf("least-time selected %s, want %s", got.Addr, b.upstreams[1].Addr)
+	}
+	b.upstreams[1].SetAlive(false)
+	if got := b.Select("client", "target"); got != b.upstreams[2] {
+		t.Fatalf("least-time selected unavailable or slower parent %s, want %s", got.Addr, b.upstreams[2].Addr)
+	}
+}
+
 func TestBalancerParsesDocumentedFragmentWeightsAndPreservesQuery(t *testing.T) {
 	b := New([]string{
 		"http://127.0.0.1:1/a%2fb?z=%20&parent-type=ws&%77eight=2&a=+&z=%2f",

@@ -314,17 +314,10 @@ func startDNSListenerQuery(t *testing.T, cfg Config, query []byte, deadline time
 }
 
 func TestDNSDirectRetriesTruncatedAnswerOnSameServer(t *testing.T) {
-	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	tcp, udp := listenDNSUpstreamPair(t)
 	defer tcp.Close()
-	server := tcp.Addr().String()
-	udp, err := net.ListenPacket("udp4", server)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer udp.Close()
+	server := tcp.Addr().String()
 	cfg := Config{LocalAddrs: []string{"127.0.0.1:0"}, DefaultMode: "direct",
 		QueryServers: []string{server}, Timeout: 3 * time.Second}
 	if runtime.GOOS == "linux" {

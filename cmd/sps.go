@@ -53,7 +53,7 @@ func init() {
 	f.StringP("control-url", "", "", "control callback URL")
 	durationSecondsFlag(f, "control-sleep", 30*time.Second, "control callback interval (bare values are seconds)")
 	f.BoolP("control-gzip", "", false, "gzip control callback POST body")
-	f.StringP("lb-method", "", "roundrobin", "lb method")
+	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight")
 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
 	f.BoolP("lb-hashtarget", "", false, "hash load balancing by target address")

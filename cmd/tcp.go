@@ -34,7 +34,7 @@ func init() {
 	f.StringP("traffic-mode", "", "normal", "traffic report mode: normal|fast")
 	durationSecondsFlag(f, "traffic-interval", 5*time.Second, "fast traffic report interval (bare values are seconds)")
 	f.BoolP("fast-global", "", false, "use one global batch reporter for fast traffic mode")
-	f.StringP("lb-method", "", "roundrobin", "load balance method")
+	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight")
 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
 	f.BoolP("lb-onlyha", "", false, "only use high-availability failover mode")

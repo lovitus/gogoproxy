@@ -35,15 +35,8 @@ func TestDNSExactProxyEmptyUsesDefaultRoute(t *testing.T) {
 			t.Parallel()
 			const host = "exact.fallback.test."
 			deadline := time.Now().Add(8 * time.Second)
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			pc, err := net.ListenPacket("udp4", listener.Addr().String())
-			if err != nil {
-				listener.Close()
-				t.Fatal(err)
-			}
+			listener, udpConn := listenDNSUpstreamPair(t)
+			pc := net.PacketConn(udpConn)
 			var tcpCount, udpCount, parentCount atomic.Uint32
 			stopSilent := make(chan struct{})
 			defer close(stopSilent)

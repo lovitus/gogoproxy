@@ -409,6 +409,21 @@ func TestCompatFlagsRegistered(t *testing.T) {
 	}
 }
 
+func TestLoadBalanceHelpListsEveryDocumentedMethod(t *testing.T) {
+	for _, command := range []*cobra.Command{httpCmd, socksCmd, spsCmd, tcpCmd, rhttpCmd} {
+		flag := command.Flags().Lookup("lb-method")
+		if flag == nil {
+			t.Fatalf("%s is missing --lb-method", command.Name())
+		}
+		usage := flag.Usage
+		for _, method := range []string{"roundrobin", "leastconn", "leasttime", "hash", "weight"} {
+			if !strings.Contains(usage, method) {
+				t.Errorf("%s --lb-method help %q does not list %q", command.Name(), usage, method)
+			}
+		}
+	}
+}
+
 func TestDocumentedDefaults(t *testing.T) {
 	kcpCommands := []*cobra.Command{
 		httpCmd, socksCmd, spsCmd, tcpCmd, udpCmd, dnsCmd,
