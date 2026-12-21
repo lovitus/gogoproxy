@@ -124,7 +124,14 @@ func TestDNSListenerBindRollback(t *testing.T) {
 				return pc, pc.LocalAddr().String()
 			}
 			firstTCP, firstUDP, firstAddress := reservePair()
-			_, blocked := reserve(busy, "127.0.0.1:0")
+			secondTCP, secondUDP, blocked := reservePair()
+			if busy == "tcp" {
+				defer secondTCP.Close()
+				secondUDP.Close()
+			} else {
+				defer secondUDP.Close()
+				secondTCP.Close()
+			}
 			firstTCP.Close()
 			firstUDP.Close()
 			svc, err := New(Config{LocalAddrs: []string{firstAddress, blocked}, DefaultMode: "direct"})
@@ -135,10 +142,12 @@ func TestDNSListenerBindRollback(t *testing.T) {
 			if err := svc.Start(t.Context()); !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatalf("starting with %s occupied at %s returned %v", busy, blocked, err)
 			}
-			// Both halves of the first endpoint must be reusable immediately,
-			// before Stop is called.
+			// No socket acquired during startup may survive rollback.
 			for _, network := range []string{"tcp", "udp"} {
 				reserve(network, firstAddress)
+				if network != busy {
+					reserve(network, blocked)
+				}
 			}
 		})
 	}

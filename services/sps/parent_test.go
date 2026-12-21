@@ -73,6 +73,7 @@ func TestSPSLuminatiModeIsRejected(t *testing.T) {
 		cfg  Config
 	}{
 		{name: "flag", cfg: Config{Luminati: true}},
+		{name: "later parent", cfg: Config{ParentAddrs: []string{"http://127.0.0.1:8080", "http://127.0.0.1:8081?luminati=1"}}},
 		{name: "parent query", cfg: Config{ParentAddrs: []string{"http://127.0.0.1:8080?luminati=true"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

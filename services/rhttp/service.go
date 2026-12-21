@@ -425,7 +425,7 @@ func (s *Service) serveHTTP(hosts map[string]*route, w http.ResponseWriter, req 
 			return
 		}
 	}
-	r := hosts[canonicalAuthority(req.Host)]
+	r := hosts[req.Host]
 	if r == nil {
 		r = hosts[""] // CLI -b accepts requests for any authority.
 	}
@@ -461,14 +461,14 @@ func (s *Service) serveHTTP(hosts map[string]*route, w http.ResponseWriter, req 
 func routesByHost(routes []*route) map[string]*route {
 	hosts := make(map[string]*route, len(routes))
 	for _, r := range routes {
-		hosts[canonicalAuthority(r.bindHost)] = r
+		hosts[r.bindHost] = r
 		if r.cliBackends {
 			hosts[""] = r
 		}
 	}
 	for _, r := range routes {
 		for alias := range r.aliases {
-			hosts[canonicalAuthority(alias)] = r
+			hosts[alias] = r
 		}
 	}
 	return hosts
@@ -614,10 +614,9 @@ func parseBindURL(raw string) (*url.URL, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported bind scheme %q", u.Scheme)
 	}
-	// The port default belongs to the listening socket, and a bind URL's path
-	// is not a selector.
+	// v15.2 keys virtual hosts by the literal authority. The port default
+	// belongs to the listening socket; a bind URL's path is not a selector.
 	u.Path, u.RawPath = "", ""
-	u.Host = canonicalAuthority(u.Host)
 	return u, nil
 }
 
@@ -647,25 +646,6 @@ func normalizeHost(host, scheme string) string {
 		port = "443"
 	}
 	return strings.ToLower(net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), port))
-}
-
-// Host names are case-insensitive on the wire. Keep the port as part of the
-// authority because rhttp uses it to distinguish virtual bindings, while
-// canonicalizing only the host component used for route lookup.
-func canonicalAuthority(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if host, port, err := net.SplitHostPort(raw); err == nil {
-		return net.JoinHostPort(canonicalHostName(host), port)
-	}
-	return canonicalHostName(strings.Trim(raw, "[]"))
-}
-
-func canonicalHostName(host string) string {
-	host = strings.TrimSuffix(host, ".")
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.String()
-	}
-	return strings.ToLower(host)
 }
 
 func listenAddrForRoute(r *route) string {

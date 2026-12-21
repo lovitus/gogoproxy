@@ -293,7 +293,7 @@ upstream = %q
 		{host, "/old/a%2Fb", 200, "api.test /v1/new/a%2Fb"},
 		{host, "/api/private", 403, ""},
 		{"alias.test:80", "/home", 200, "api.test /v1/home"},
-		{"ALIAS.TEST:80", "/home", 200, "api.test /v1/home"},
+		{"ALIAS.TEST:80", "/home", 400, ""},
 		{"alias.test:80", "/api/private", 403, ""},
 		{"alias.test", "/home", 400, ""},
 	} {

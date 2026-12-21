@@ -199,12 +199,20 @@ func (r TrafficReport) object() map[string]any {
 	return fields
 }
 
+type queuedReport struct {
+	report   TrafficReport
+	failures int
+}
+
 type globalTrafficBatcher struct {
 	key      trafficEndpoint
 	interval time.Duration
 	timer    *time.Timer
 	active   map[*TrafficCounter]struct{}
-	finished []TrafficReport
+	finished []queuedReport
+	flushing bool
+	backoff  time.Duration
+	dropped  int
 	send     sync.Mutex
 	client   *http.Client
 }
@@ -214,7 +222,11 @@ type trafficEndpoint struct {
 	proxyURL string
 }
 
-const maxGlobalTrafficBatch = 4096
+const (
+	maxGlobalTrafficBatch = 4096
+	maxQueuedReports      = 2 * maxGlobalTrafficBatch
+	maxReportAttempts     = 3
+)
 
 var globalTraffic struct {
 	sync.Mutex
@@ -238,7 +250,9 @@ func registerGlobalCounter(c *TrafficCounter) *globalTrafficBatcher {
 		b.timer = time.AfterFunc(b.interval, b.flush)
 	} else if c.interval < b.interval {
 		b.interval = c.interval
-		b.timer.Reset(c.interval)
+		if b.backoff == 0 && !b.flushing {
+			b.timer.Reset(c.interval)
+		}
 	}
 	b.active[c] = struct{}{}
 	return b
@@ -250,13 +264,21 @@ func (b *globalTrafficBatcher) finish(c *TrafficCounter) {
 	if n := atomic.SwapInt64(&c.bytes, 0); n > 0 {
 		report := c.report
 		report.Bytes = n
-		b.finished = append(b.finished, report)
+		b.enqueue(queuedReport{report: report})
+		if len(b.finished) == maxGlobalTrafficBatch && !b.flushing && b.backoff == 0 {
+			b.timer.Reset(0)
+		}
 	}
-	full := len(b.finished) >= maxGlobalTrafficBatch
 	globalTraffic.Unlock()
-	if full {
-		b.flush()
+}
+
+// Caller holds globalTraffic. Never wait for the receiver on a proxy connection.
+func (b *globalTrafficBatcher) enqueue(item queuedReport) {
+	if len(b.finished) >= maxQueuedReports {
+		b.dropped++
+		return
 	}
+	b.finished = append(b.finished, item)
 }
 
 // FlushGlobalTraffic joins an in-flight callback and sends outstanding deltas
@@ -278,55 +300,73 @@ func (b *globalTrafficBatcher) flush() {
 		globalTraffic.Unlock()
 		return
 	}
-	// Detach the batch from the shared queue before doing any network I/O.
-	// This also prevents retry bookkeeping from reusing the queue's backing
-	// array while connection handlers append new reports concurrently.
-	batch := append([]TrafficReport(nil), b.finished...)
+	b.flushing = true
+	batch := b.finished
 	b.finished = nil
 	for c := range b.active {
+		if len(batch) == maxQueuedReports {
+			break // Leave unsampled bytes on the live counter.
+		}
 		if n := atomic.SwapInt64(&c.bytes, 0); n > 0 {
 			report := c.report
 			report.Bytes = n
-			batch = append(batch, report)
+			batch = append(batch, queuedReport{report: report})
 		}
 	}
 	globalTraffic.Unlock()
+
+	failed := false
 	for len(batch) > 0 {
 		size := min(len(batch), maxGlobalTrafficBatch)
-		if !b.post(batch[:size]) {
-			// Keep every report that was not acknowledged with 204. The
-			// callback may be temporarily unavailable, and dropping this
-			// batch would permanently under-report traffic.
-			retry := make([]TrafficReport, 0, len(batch))
-			retry = append(retry, batch[:size]...)
-			retry = append(retry, batch[size:]...)
-			globalTraffic.Lock()
-			b.finished = append(retry, b.finished...)
-			globalTraffic.Unlock()
-			b.resetTimer()
-			return
+		if b.post(batch[:size]) {
+			batch = batch[size:]
+			continue
 		}
-		batch = batch[size:]
+		failed = true
+		// Put unattempted records ahead of retries so a bad batch cannot
+		// permanently starve later reports. Concurrent completions stay queued.
+		globalTraffic.Lock()
+		for _, item := range batch[size:] {
+			b.enqueue(item)
+		}
+		for _, item := range batch[:size] {
+			item.failures++
+			if item.failures >= maxReportAttempts {
+				b.dropped++
+			} else {
+				b.enqueue(item)
+			}
+		}
+		globalTraffic.Unlock()
+		break
 	}
-	b.resetTimer()
-}
 
-func (b *globalTrafficBatcher) resetTimer() {
 	globalTraffic.Lock()
-	defer globalTraffic.Unlock()
+	b.flushing = false
+	dropped := b.dropped
+	b.dropped = 0
+	if failed {
+		b.backoff = min(time.Minute, max(time.Second, b.interval, 2*b.backoff))
+	} else {
+		b.backoff = 0
+	}
 	if len(b.active) == 0 && len(b.finished) == 0 {
 		b.timer.Stop()
 		delete(globalTraffic.batchers, b.key)
 		b.client.CloseIdleConnections()
 	} else {
-		b.timer.Reset(b.interval)
+		b.timer.Reset(max(b.interval, b.backoff))
+	}
+	globalTraffic.Unlock()
+	if dropped != 0 {
+		Warn("traffic queue capacity or retry limit reached: dropped %d reports", dropped)
 	}
 }
 
-func (b *globalTrafficBatcher) post(batch []TrafficReport) bool {
+func (b *globalTrafficBatcher) post(batch []queuedReport) bool {
 	body := make([]map[string]any, 0, len(batch))
 	for _, r := range batch {
-		body = append(body, r.object())
+		body = append(body, r.report.object())
 	}
 	data, err := json.Marshal(body)
 	if err != nil {

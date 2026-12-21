@@ -5544,14 +5544,13 @@ async def rhttp_process(binary, label, work, port, cases, responses):
                 await asyncio.gather(console, return_exceptions=True)
 
 
-def rhttp_compare(case, responses, visits, host_names, proof, *, scope):
+def rhttp_compare(case, responses, visits, host_names, proof):
     stage = f"rhttp.{case.name}"
     expectation = {
         "forward": "static-route-with-target-host",
         "last-binding": "static-last-host-declaration-keeps-request-uri",
         "implicit-bind": "static-distinct-bind-without-explicit-default-port",
         "alias-spelling": "measure-bind-url-spelling-with-explicit-alias-port",
-        "case-insensitive": "case-insensitive-host-authority",
         "wire-uri": "decoded-path-route-measure-wire-uri",
         "bad-request": "static-400-bad-request-html-without-origin",
         "forbid": "static-403-forbidden-html-without-origin",
@@ -5560,7 +5559,7 @@ def rhttp_compare(case, responses, visits, host_names, proof, *, scope):
     }
     report(f"{stage}.expect", "INFO", expectation[case.rule])
     expected = case.uri.encode("ascii")
-    required_host = "last-target" if case.rule in ("last-binding", "case-insensitive") else "target"
+    required_host = "last-target" if case.rule == "last-binding" else "target"
     timeout = RHTTP_TIMEOUT_MS / 1000
     observations = {}
     failed = False
@@ -5608,16 +5607,6 @@ def rhttp_compare(case, responses, visits, host_names, proof, *, scope):
         denied = status == 400 and receipt == "none"
         if receipt == "unconfirmed":
             error = error or "origin-absence-unconfirmed"
-        elif case.rule == "case-insensitive" and label == "U" and status == 400 and receipt == "none":
-            # v15.2 treats DNS host names as case-sensitive in this path. The
-            # supported implementation follows HTTP authority semantics, so a
-            # reference 400 is recorded as a baseline difference.
-            if body_kind != "bad-request-html":
-                error = error or "expected-bad-request-html"
-            else:
-                report(f"{stage}.U", "BASELINE_FAIL", "reference-case-sensitive-authority")
-                if scope == "vendor":
-                    failed = True
         elif case.rule in ("bad-request", "forbid") or (case.rule == "alias-spelling" and denied):
             required = 403 if case.rule == "forbid" else 400
             required_body = "forbidden-html" if required == 403 else "bad-request-html"
@@ -5662,12 +5651,6 @@ def rhttp_compare(case, responses, visits, host_names, proof, *, scope):
     official, u_hosts, u_uris = observations["U"]
     candidate, l_hosts, l_uris = observations["L"]
     differences = []
-    reference_case_sensitive = (case.rule == "case-insensitive" and scope == "supported"
-                                and official.status == 400 and len(u_hosts) == 0
-                                and candidate.status == 200 and len(l_hosts) == 1)
-    if reference_case_sensitive:
-        report(f"{stage}.parity", "INFO", "candidate-normalizes-authority-reference-case-sensitive")
-        return 1 if failed else 0
     if not official.status or not candidate.status:
         report(f"{stage}.status", "BLOCKED", "http-response-unavailable")
     elif official.status != candidate.status:
@@ -5706,7 +5689,7 @@ def rhttp_compare(case, responses, visits, host_names, proof, *, scope):
     return 0
 
 
-async def rhttp_suite(binaries, work, *, scope="vendor"):
+async def rhttp_suite(binaries, work):
     visits = {"U": {}, "L": {}}
     responses = {"U": {}, "L": {}}
     report("rhttp.alias-config-without-port", "INFO", "not-exercised-fixture-uses-explicit-alias-ports")
@@ -5801,7 +5784,7 @@ async def rhttp_suite(binaries, work, *, scope="vendor"):
             RHTTPCase("inherited-alias-allowlist", LOOPBACK, inherited_alias, "/outside", "bad-request", 80),
             RHTTPCase("inherited-alias-forbidden", LOOPBACK, inherited_alias, "/last/private", "forbid", 80),
             RHTTPCase("bind-implicit-default-port", LOOPBACK, plain_bind, "/other/item", "implicit-bind", 80),
-            RHTTPCase("bind-host-case", LOOPBACK, explicit_bind.lower(), "/last/item?x=1", "case-insensitive", 80),
+            RHTTPCase("bind-host-case", LOOPBACK, explicit_bind.lower(), "/last/item?x=1", "bad-request", 80),
             RHTTPCase("prefix-bare-child", LOOPBACK, primary, "/plain/child"),
             RHTTPCase("prefix-bare-stem", LOOPBACK, primary, "/plain"),
             RHTTPCase("prefix-bare-text", LOOPBACK, primary, "/plainmore"),
@@ -5833,7 +5816,7 @@ async def rhttp_suite(binaries, work, *, scope="vendor"):
             report(f"rhttp.origin.{label}", "FAIL", "unattributed-origin-request")
             failed = 1
     for case in cases:
-        failed |= rhttp_compare(case, responses, visits, host_names, proofs[case.name], scope=scope)
+        failed |= rhttp_compare(case, responses, visits, host_names, proofs[case.name])
     if cleanup_error is not None:
         raise cleanup_error
     return failed
@@ -5841,7 +5824,7 @@ async def rhttp_suite(binaries, work, *, scope="vendor"):
 
 async def run_family(args, binaries, family, names, fixture):
     if family == "rhttp":
-        return await rhttp_suite(binaries, fixture, scope=args.scope)
+        return await rhttp_suite(binaries, fixture)
     if family == "jumper":
         return await jumper_suite(binaries, fixture, args.udp)
     if family == "p2p":

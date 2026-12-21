@@ -271,15 +271,9 @@ func (m *ControlManager) closeMatching(reported []registeredConn, users, ips str
 		}
 	} else {
 		userSet, ipSet = splitCSVSet(users), splitCSVSet(ips)
-		for _, reportedConn := range reported {
-			if !userSet[reportedConn.User] && !ipSet[reportedConn.ip] {
-				continue
-			}
-			// Apply user/IP revocations to the same snapshot that the
-			// controller evaluated. A connection registered while the
-			// request was in flight needs its own control decision.
-			if live, ok := m.conns[reportedConn.ID]; ok {
-				toClose = append(toClose, live)
+		for _, c := range m.conns {
+			if userSet[c.User] || ipSet[c.ip] {
+				toClose = append(toClose, c)
 			}
 		}
 	}

@@ -263,7 +263,7 @@ func TestControlRevokesReportedIDAfterClientDisconnects(t *testing.T) {
 	}
 }
 
-func TestControlUserRevocationDoesNotCloseConnectionAddedAfterSnapshot(t *testing.T) {
+func TestControlUserRevocationClosesConnectionAddedAfterSnapshot(t *testing.T) {
 	posted := make(chan struct{})
 	release := make(chan struct{})
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,7 +318,7 @@ func TestControlUserRevocationDoesNotCloseConnectionAddedAfterSnapshot(t *testin
 	if !readClosed(oldPeer) {
 		t.Fatal("connection present in the snapshot was not closed")
 	}
-	if readClosed(newPeer) {
-		t.Fatal("connection added after the snapshot was closed")
+	if !readClosed(newPeer) {
+		t.Fatal("revoked user retained a connection opened while the decision was pending")
 	}
 }

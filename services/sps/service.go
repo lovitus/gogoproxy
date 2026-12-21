@@ -213,6 +213,25 @@ func New(cfg Config) (*Service, error) {
 		cfg.UDPEnabled = true
 		cfg.UDPFixed = true
 	}
+	var parentTakesUserPass, mayCascadeUserPass bool
+	for _, raw := range cfg.ParentAddrs {
+		addr, _ := utils.SplitUpstreamWeight(raw)
+		ep, err := parseParentEndpoint(addr, cfg.ParentProto)
+		if err != nil {
+			continue
+		}
+		if ep.luminati {
+			return nil, errors.New("SPS upstream luminati mode is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
+		}
+		if !ep.acceptsClientCredentials() {
+			continue
+		}
+		parentTakesUserPass = true
+		// The SOCKS greeting precedes the destination and parent selection.
+		if !ep.present && cfg.ParentAuth == "" {
+			mayCascadeUserPass = true
+		}
+	}
 	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
 	if err != nil {
 		return nil, err
@@ -237,6 +256,8 @@ func New(cfg Config) (*Service, error) {
 		bindSelector: utils.NewBindSelector(cfg.BindListen, cfg.BindIPs, cfg.BindRefresh),
 		ssUDPSlots:   socksudp.NewExchangeSlots(256),
 	}
+	s.parentTakesUserPass = parentTakesUserPass
+	s.mayCascadeUserPass = mayCascadeUserPass
 	if err := s.bindSelector.Validate(); err != nil {
 		return nil, err
 	}
@@ -303,25 +324,6 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	if len(cfg.ParentAddrs) > 0 {
-		for _, raw := range cfg.ParentAddrs {
-			addr, _ := utils.SplitUpstreamWeight(raw)
-			ep, err := parseParentEndpoint(addr, cfg.ParentProto)
-			if err != nil {
-				continue
-			}
-			if ep.luminati {
-				return nil, errors.New("SPS upstream luminati mode is unsupported; use a standard HTTP CONNECT, SOCKS5, or Shadowsocks upstream")
-			}
-			if !ep.acceptsClientCredentials() {
-				continue
-			}
-			s.parentTakesUserPass = true
-			// The SOCKS greeting precedes the destination and parent selection.
-			if !ep.present && cfg.ParentAuth == "" {
-				s.mayCascadeUserPass = true
-				break
-			}
-		}
 		method := lb.Method(cfg.LBMethod)
 		if method == "" {
 			method = lb.RoundRobin

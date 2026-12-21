@@ -192,3 +192,22 @@ func TestTrafficCounterFastGlobalRequeuePreservesReportsFinishedDuringPost(t *te
 		t.Fatalf("reported bytes = %d, want %d across retry", got, want)
 	}
 }
+
+func TestTrafficCounterFastGlobalBoundsFailedRetries(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	c := NewTrafficCounter(TrafficReport{URL: srv.URL, Service: "http"}, "fast", time.Hour, true)
+	c.Add(13)
+	c.Finish(0)
+	for range maxReportAttempts + 2 {
+		FlushGlobalTraffic(srv.URL, "")
+	}
+	if got := calls.Load(); got != maxReportAttempts {
+		t.Fatalf("failed callback calls = %d, want bounded at %d", got, maxReportAttempts)
+	}
+}
