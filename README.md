@@ -14,6 +14,8 @@ HTTP 命令的 `-g` 按原中文手册表示网关公网地址，用于绕过上
 
 用 `Proxy CLI interop v15.2` 复验时选择 `candidate_source=release` 并填写 `release_tag`。任务校验压缩包摘要、平台、Git 标签对应提交、Go 构建记录和 `proxy --version`。Linux amd64 报告中的 `commit` 是验收代码提交，`candidate_commit` 是程序提交。Windows amd64、macOS arm64 和 Linux arm64 在各自的原生任务中记录所用资产，macOS amd64 只有交叉构建检查。ARM64 从旧版升级到官方免费版的独立检查仍使用专门的测试构建。
 
+发布前可在同一分支选择 `candidate_source=build`，将 `build_run_id` 填为成功的手动 `build` 运行编号，`release_tag` 填为构建时的 `candidate_version`。此模式下载并校验 GitHub Actions 归档，直接使用包里的程序。报告记录构建编号、归档 ID、归档和压缩包的摘要。归档过期、跨分支、版本不符或缺少平台包都会终止验收。通过后仍需对实际 Release 做发布包核对。
+
 ## SOCKS5 UDP
 
 从发行包运行下面的命令，可以让多个 SOCKS5 会话共享一个由系统分配的 UDP 中继端口。客户端通过 `UDP ASSOCIATE` 取得中继的 IP 和端口。

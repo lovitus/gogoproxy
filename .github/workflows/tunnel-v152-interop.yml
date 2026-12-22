@@ -27,19 +27,27 @@ on:
         description: Candidate binary source
         required: true
         type: choice
-        options: [source, release]
+        options: [source, release, build]
         default: source
       release_tag:
-        description: Repository Release tag when candidate_source is release
+        description: Release tag or expected staged package version
+        required: false
+        type: string
+        default: ''
+      build_run_id:
+        description: Successful manual build run on this branch when candidate_source is build
         required: false
         type: string
         default: ''
 
 permissions:
   contents: read
+  actions: read
 
 env:
   RELEASE_TAG: ${{ inputs.release_tag }}
+  CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
+  BUILD_RUN_ID: ${{ inputs.build_run_id }}
 
 jobs:
   native-linux-arm64-update:
@@ -56,11 +64,15 @@ jobs:
           cache: false
       - name: Verify release selection and installation on ARM64
         run: go test -mod=readonly -tags=with_gvisor ./cmd -run '^Test(UpdateReleaseAssetSelection|UpdateLinuxARM64V8Install|LatestUpdateWithoutPlatformAsset)$'
-      - name: Verify the native ARM64 release and exercise its updater
-        if: ${{ inputs.candidate_source == 'release' }}
+      - name: Verify the native ARM64 package
+        if: ${{ inputs.candidate_source != 'source' }}
+        env:
+          GH_TOKEN: ${{ inputs.candidate_source == 'build' && github.token || '' }}
+        run: python3 -I -B acceptance/release_asset.py linux-arm64 "$RUNNER_TEMP/proxy-arm64"
+      - name: Exercise the packaged ARM64 updater
+        if: ${{ inputs.candidate_source != 'source' }}
         run: |
           set -euo pipefail
-          python3 -I -B acceptance/release_asset.py linux-arm64 "$RUNNER_TEMP/proxy-arm64"
           python3 -I -B acceptance/update_cli_e2e.py "$RUNNER_TEMP/proxy-arm64" >> "$GITHUB_STEP_SUMMARY"
       - name: Upgrade a disposable installation from the v15.2 free release
         shell: bash
@@ -92,19 +104,23 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Verify installed PE image and rejection paths
+      - name: Prepare the native Windows CLI
         shell: pwsh
         env:
           CGO_ENABLED: '0'
-          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
+          GH_TOKEN: ${{ inputs.candidate_source == 'build' && github.token || '' }}
         run: |
           $candidate = Join-Path $env:RUNNER_TEMP 'proxy-windows.exe'
-          if ($env:CANDIDATE_SOURCE -eq 'release') {
+          if ($env:CANDIDATE_SOURCE -ne 'source') {
             python -I -B acceptance/release_asset.py windows-amd64 $candidate
           } else {
             go build -mod=readonly -trimpath -tags=with_gvisor -o $candidate .
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed PE image and rejection paths
+        shell: pwsh
+        run: |
+          $candidate = Join-Path $env:RUNNER_TEMP 'proxy-windows.exe'
           python -I -B acceptance/update_cli_e2e.py $candidate >> $env:GITHUB_STEP_SUMMARY
           exit $LASTEXITCODE
 
@@ -125,10 +141,10 @@ jobs:
         shell: bash
         env:
           CGO_ENABLED: '0'
-          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
+          GH_TOKEN: ${{ inputs.candidate_source == 'build' && github.token || '' }}
         run: |
           set -euo pipefail
-          if [[ "$CANDIDATE_SOURCE" == release ]]; then
+          if [[ "$CANDIDATE_SOURCE" != source ]]; then
             python3 -I -B acceptance/release_asset.py darwin-arm64 "$RUNNER_TEMP/proxy-macos"
           else
             go build -mod=readonly -trimpath -tags=with_gvisor -o "$RUNNER_TEMP/proxy-macos" .
@@ -186,7 +202,7 @@ jobs:
         env:
           NAMESPACE_ONLY: ${{ inputs.family == 'bind' || inputs.family == 'tun' }}
           SCOPE: ${{ inputs.scope }}
-          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
+          GH_TOKEN: ${{ inputs.candidate_source == 'build' && github.token || '' }}
         run: |
           set -euo pipefail
           umask 077
@@ -224,8 +240,8 @@ jobs:
               printf 'candidate_release=source-build\ncandidate_commit=%s\ncandidate_archive_sha256=\ncandidate_sha256=%s\n' \
                 "$GITHUB_SHA" "$(sha256sum "$work/bin/candidate" | cut -d' ' -f1)" > "$work/candidate.txt"
               ;;
-            release)
-              criterion=release-identity
+            release|build)
+              criterion="$CANDIDATE_SOURCE-identity"
               python3 -I -B acceptance/release_asset.py linux-amd64 "$work/bin/candidate" > "$work/candidate.txt"
               ;;
             *)
