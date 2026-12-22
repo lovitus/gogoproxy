@@ -98,11 +98,14 @@ def counters(path, ids):
 async def transfer(roles, entry, origin, bridge_port, sizes):
     upload, download = (secrets.token_bytes(n) for n in sizes)
     loop = asyncio.get_running_loop()
+    origin_phase, entry_phase = "accept", "connect"
 
     async def backend():
+        nonlocal origin_phase
         peer, source = await loop.sock_accept(origin)
         with peer:
             peer.setblocking(False)
+            origin_phase = "upload"
             if await read_exact(peer, len(upload)) != upload:
                 raise CheckFailed("panel-origin-request")
             port = origin.getsockname()[1]
@@ -115,37 +118,51 @@ async def transfer(roles, entry, origin, bridge_port, sizes):
                 if not any(f.local_port in panel_peers and f.remote_port == bridge_port and f.state == "01"
                            for f in owned_sockets(roles[role].pid, "tcp")):
                     raise CheckFailed("panel-bridge-peer-process")
+            origin_phase = "reply"
             await loop.sock_sendall(peer, download)
+            origin_phase = "done"
 
     async def entry_request():
+        nonlocal entry_phase
         with socket.socket() as probe:
             probe.setblocking(False)
             await loop.sock_connect(probe, (LOOPBACK, entry))
+            entry_phase = "upload"
             await loop.sock_sendall(probe, upload)
+            entry_phase = "reply"
             if await read_exact(probe, len(download)) != download:
                 raise CheckFailed("panel-entry-reply")
+            entry_phase = "done"
 
     tasks = [asyncio.create_task(backend()), asyncio.create_task(entry_request())]
     try:
         async with asyncio.timeout(15):
             await asyncio.gather(*tasks)
+    except TimeoutError as exc:
+        raise CheckFailed(f"timeout-entry-{entry_phase}-origin-{origin_phase}") from exc
     finally:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def measure(stage, binary, roles, work, path, ids, entries, origins, bridge_port, client_key):
+async def measure(stage, binary, roles, work, path, ids, guards, origins, bridge_port, client_key):
     deltas = []
-    for index, (entry, origin) in enumerate(zip(entries, origins, strict=True)):
+    for index, (guard, origin) in enumerate(zip(guards, origins, strict=True)):
         before = counters(path, ids)
+        entry = guard.getsockname()[1]
         route = f"tcp://{LOOPBACK}:{entry}@{LOOPBACK}:{origin.getsockname()[1]}"
         server = {}
         try:
+            # Keep the other port reserved throughout the first accounting interval.
+            guard.close()
             await spawn(server, "server", binary, ["server", "-T", "tcp", "-P", f"{LOOPBACK}:{bridge_port}",
                         "--k", client_key, "--server-id", str(ids[index]), "-r", route], work)
             await asyncio.sleep(2)
-            await transfer(roles | server, entry, origin, bridge_port, TRANSFER_SIZES[index])
+            try:
+                await transfer(roles | server, entry, origin, bridge_port, TRANSFER_SIZES[index])
+            except (CheckFailed, OSError, EOFError) as exc:
+                raise CheckFailed(f"mapping-{index + 1}-{error_criterion(exc)}") from exc
         finally:
             await finish(server)
         # The v5.3 save daemon persists deltas every ten seconds. Read both
@@ -222,9 +239,7 @@ async def run_measurement(binary, client_binary, panel, root, sockets, stage):
             raise CheckFailed("panel-configured-bridge-not-listening")
         await spawn(roles, "client", client_binary,
                     ["client", "-T", "tcp", "-P", f"{LOOPBACK}:{bridge_port}", "--k", client_key], str(work))
-        for guard in guards:
-            guard.close()
-        return await measure(stage, binary, roles, str(work), database, ids, entries, origins,
+        return await measure(stage, binary, roles, str(work), database, ids, guards, origins,
                              bridge_port, client_key)
     finally:
         await finish(roles)

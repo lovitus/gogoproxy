@@ -38,6 +38,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
+
 jobs:
   native-linux-arm64-update:
     if: ${{ inputs.family == 'update' || inputs.family == 'all' }}
@@ -53,6 +56,12 @@ jobs:
           cache: false
       - name: Verify release selection and installation on ARM64
         run: go test -mod=readonly -tags=with_gvisor ./cmd -run '^Test(UpdateReleaseAssetSelection|UpdateLinuxARM64V8Install|LatestUpdateWithoutPlatformAsset)$'
+      - name: Verify the native ARM64 release and exercise its updater
+        if: ${{ inputs.candidate_source == 'release' }}
+        run: |
+          set -euo pipefail
+          python3 -I -B acceptance/release_asset.py linux-arm64 "$RUNNER_TEMP/proxy-arm64"
+          python3 -I -B acceptance/update_cli_e2e.py "$RUNNER_TEMP/proxy-arm64" >> "$GITHUB_STEP_SUMMARY"
       - name: Upgrade a disposable installation from the v15.2 free release
         shell: bash
         env:
@@ -87,9 +96,14 @@ jobs:
         shell: pwsh
         env:
           CGO_ENABLED: '0'
+          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
         run: |
           $candidate = Join-Path $env:RUNNER_TEMP 'proxy-windows.exe'
-          go build -mod=readonly -trimpath -tags=with_gvisor -o $candidate .
+          if ($env:CANDIDATE_SOURCE -eq 'release') {
+            python -I -B acceptance/release_asset.py windows-amd64 $candidate
+          } else {
+            go build -mod=readonly -trimpath -tags=with_gvisor -o $candidate .
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B acceptance/update_cli_e2e.py $candidate >> $env:GITHUB_STEP_SUMMARY
           exit $LASTEXITCODE
@@ -106,14 +120,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build the native macOS CLI
+      - name: Prepare the native macOS CLI
         id: native_build
         shell: bash
         env:
           CGO_ENABLED: '0'
+          CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
         run: |
           set -euo pipefail
-          go build -mod=readonly -trimpath -tags=with_gvisor -o "$RUNNER_TEMP/proxy-macos" .
+          if [[ "$CANDIDATE_SOURCE" == release ]]; then
+            python3 -I -B acceptance/release_asset.py darwin-arm64 "$RUNNER_TEMP/proxy-macos"
+          else
+            go build -mod=readonly -trimpath -tags=with_gvisor -o "$RUNNER_TEMP/proxy-macos" .
+          fi
       - name: Verify macOS DNS and compare native UDP replies
         if: ${{ inputs.family == 'dns' || inputs.family == 'all' }}
         shell: bash
@@ -168,7 +187,6 @@ jobs:
           NAMESPACE_ONLY: ${{ inputs.family == 'bind' || inputs.family == 'tun' }}
           SCOPE: ${{ inputs.scope }}
           CANDIDATE_SOURCE: ${{ inputs.candidate_source }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           umask 077
@@ -196,42 +214,19 @@ jobs:
             criterion=offline-runtime-image
             docker pull --quiet --platform linux/amd64 "$RUNTIME" >/dev/null 2>&1
           fi
-          criterion=candidate-dependencies
-          go mod download >/dev/null 2>&1
           case "$CANDIDATE_SOURCE" in
             source)
+              criterion=candidate-dependencies
+              go mod download >/dev/null 2>&1
               criterion=candidate-build
               GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath \
                 -tags=with_gvisor -ldflags='-s -w' -o "$work/bin/candidate" . >/dev/null 2>&1
-              candidate_release='source-build'
-              candidate_archive_sha=''
+              printf 'candidate_release=source-build\ncandidate_commit=%s\ncandidate_archive_sha256=\ncandidate_sha256=%s\n' \
+                "$GITHUB_SHA" "$(sha256sum "$work/bin/candidate" | cut -d' ' -f1)" > "$work/candidate.txt"
               ;;
             release)
-              if [[ ! "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]]; then
-                printf '%s\n' 'stage=prepare result=FAIL criterion=release-tag-input'
-                exit 2
-              fi
-              criterion=release-metadata
-              release_json=$(curl --fail --silent --show-error --location \
-                --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 30 \
-                --header 'Accept: application/vnd.github+json' \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-              release_url=$(jq -r '.assets[] | select(.name == "proxy-linux-amd64.tar.gz") | .browser_download_url' <<<"$release_json")
-              release_digest=$(jq -r '.assets[] | select(.name == "proxy-linux-amd64.tar.gz") | .digest' <<<"$release_json")
-              if [[ -z "$release_url" || -z "$release_digest" || "$release_digest" != sha256:* ]]; then
-                printf '%s\n' 'stage=prepare result=FAIL criterion=release-asset-metadata'
-                exit 1
-              fi
-              candidate_archive_sha=${release_digest#sha256:}
-              criterion=release-download
-              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-                --connect-timeout 15 --max-time 120 --max-redirs 5 \
-                --output "$work/candidate.tgz" "$release_url"
-              criterion=release-archive-digest
-              printf '%s  %s\n' "$candidate_archive_sha" "$work/candidate.tgz" | sha256sum --check --status
-              criterion=release-member
-              tar -xzOf "$work/candidate.tgz" -- proxy > "$work/bin/candidate"
-              candidate_release="$RELEASE_TAG"
+              criterion=release-identity
+              python3 -I -B acceptance/release_asset.py linux-amd64 "$work/bin/candidate" > "$work/candidate.txt"
               ;;
             *)
               printf '%s\n' 'stage=prepare result=FAIL criterion=candidate-source-input'
@@ -244,8 +239,6 @@ jobs:
           install -m 0444 acceptance/package_cli_e2e.py "$work/bin/package_cli_e2e.py"
           install -m 0444 acceptance/tun_cli_e2e.py "$work/bin/tun_cli_e2e.py"
           install -m 0444 acceptance/update_cli_e2e.py "$work/bin/update_cli_e2e.py"
-          chmod 0555 "$work/bin/candidate"
-          candidate_sha=$(sha256sum "$work/bin/candidate" | cut -d' ' -f1)
           harness_sha=$(sha256sum "$work/bin/tunnel_cli_e2e.py" | cut -d' ' -f1)
           {
             printf 'repository=%s\ncommit=%s\nrun=%s\nattempt=%s\n' \
@@ -255,8 +248,8 @@ jobs:
               printf 'release=v15.2-free-linux-amd64\narchive_sha256=%s\nupstream_sha256=%s\nruntime=%s\n' \
                 "$ARCHIVE_SHA256" "$BINARY_SHA256" "$RUNTIME"
             fi
-            printf 'candidate_source=%s\ncandidate_release=%s\ncandidate_archive_sha256=%s\ncandidate_sha256=%s\nharness_sha256=%s\n' \
-              "$CANDIDATE_SOURCE" "$candidate_release" "$candidate_archive_sha" "$candidate_sha" "$harness_sha"
+            printf 'candidate_source=%s\nharness_sha256=%s\n' "$CANDIDATE_SOURCE" "$harness_sha"
+            cat "$work/candidate.txt"
             printf 'package_harness_sha256=%s\n' "$(sha256sum "$work/bin/package_cli_e2e.py" | cut -d' ' -f1)"
             printf 'tun_harness_sha256=%s\n' "$(sha256sum "$work/bin/tun_cli_e2e.py" | cut -d' ' -f1)"
             printf 'update_harness_sha256=%s\n' "$(sha256sum "$work/bin/update_cli_e2e.py" | cut -d' ' -f1)"

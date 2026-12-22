@@ -9,6 +9,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: Version for staged packages before tagging (leave empty for a snapshot)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -94,6 +99,8 @@ jobs:
           path: ${{ runner.temp }}/package
       - name: Build
         shell: bash
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -103,16 +110,30 @@ jobs:
             ext=".exe"
           fi
           flags="-s -w -X goproxy/cmd.updateRepository=$GITHUB_REPOSITORY"
-          if [[ "$GITHUB_REF_TYPE" = tag && "$GITHUB_REF_NAME" =~ ^v?[0-9][0-9a-zA-Z.+-]*$ ]]; then
-            flags+=" -X goproxy/cmd.Version=$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            CANDIDATE_VERSION="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$CANDIDATE_VERSION" ]]; then
+            [[ "$CANDIDATE_VERSION" =~ ^v[0-9][0-9a-zA-Z.+-]*$ ]]
+            flags+=" -X goproxy/cmd.Version=$CANDIDATE_VERSION"
           fi
           GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" CGO_ENABLED=0 \
             go build -tags=with_gvisor -trimpath -ldflags="$flags" -o "$RUNNER_TEMP/package/proxy${ext}" .
+          go version -m -json "$RUNNER_TEMP/package/proxy${ext}" | jq -e --arg sha "$GITHUB_SHA" \
+            --arg platform "$name" '
+              .Settings | from_entries |
+              ."vcs.revision" == $sha and ."vcs.modified" == "false" and
+              ("proxy-" + .GOOS + "-" + .GOARCH) == $platform' >/dev/null
+          if [[ "$name" == proxy-linux-amd64 && -n "$CANDIDATE_VERSION" ]]; then
+            [[ $("$RUNNER_TEMP/package/proxy" --version) == "proxy version $CANDIDATE_VERSION" ]]
+          fi
           for notice in NOTICE LICENSE internal/cmsg/LICENSE internal/lib/LICENSE; do
             install -Dm644 "third_party/kcp-go/$notice" "$RUNNER_TEMP/package/licenses/kcp-go/$notice"
           done
           install -m 0644 README.md UNSUPPORTED.md readme-original-project-cn.md "$RUNNER_TEMP/package/"
           (cd "$RUNNER_TEMP/package" && tar -czf "$GITHUB_WORKSPACE/dist/${name}.tar.gz" -- *)
+          printf 'commit=%s version=%s archive=%s sha256=%s\n' "$GITHUB_SHA" "${CANDIDATE_VERSION:-snapshot}" \
+            "$name.tar.gz" "$(sha256sum "dist/$name.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise the installed Linux CLI
         if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}
         shell: bash

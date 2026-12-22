@@ -6,6 +6,14 @@
 
 HTTP 命令的 `-g` 按原中文手册表示网关公网地址，用于绕过上级并保护 NAT 回环。出口回环检测的扩展参数使用长格式 `--local-bind-ips`，这个参数在 HTTP、SOCKS5 和 SPS 中都可重复指定。
 
+## 发布包核对
+
+`v15.2.0` 与 `v15.2.1-rc1` 均为预发布。RC1 的五个二进制来自构建 `50759683270` 的提交 `c7d494f`，但远端 RC1 标签指向 `efbe8a0`。请勿用该标签的源码复现这些二进制，或将 RC1 用作正式部署版本。
+
+手动运行 `build` 时可填写 `candidate_version`，例如 `v15.2.1-rc2`。留空只生成开发快照。打标签时以标签名为准。构建报告列出提交、版本、平台包和 SHA-256。发布前需核对待发布标签指向该构建提交，保留已验证的原始压缩包。构建不会自动发布。
+
+用 `Proxy CLI interop v15.2` 复验时选择 `candidate_source=release` 并填写 `release_tag`。任务校验压缩包摘要、平台、Git 标签对应提交、Go 构建记录和 `proxy --version`。Linux amd64 报告中的 `commit` 是验收代码提交，`candidate_commit` 是程序提交。Windows amd64、macOS arm64 和 Linux arm64 在各自的原生任务中记录所用资产，macOS amd64 只有交叉构建检查。ARM64 从旧版升级到官方免费版的独立检查仍使用专门的测试构建。
+
 ## SOCKS5 UDP
 
 从发行包运行下面的命令，可以让多个 SOCKS5 会话共享一个由系统分配的 UDP 中继端口。客户端通过 `UDP ASSOCIATE` 取得中继的 IP 和端口。
