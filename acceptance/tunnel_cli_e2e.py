@@ -474,6 +474,8 @@ async def check_discovery_denial(address):
 class DiscoveryFixture(asyncio.DatagramProtocol):
     def __init__(self, mode):
         self.mode = mode
+        self.startup = None
+        self.startup_answers = 0
         self.discovery_peers = set()
         self.punchers = set()
         self.sealed = False
@@ -491,6 +493,20 @@ class DiscoveryFixture(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
 
+    async def answer_client_startup(self):
+        # The pinned client probes a temporary socket before registration.
+        # Hold the reply until spawn has recorded its PID. No server exists yet.
+        try:
+            async with asyncio.timeout(3):
+                peer = await self.startup
+        except TimeoutError:
+            raise CheckFailed("client-startup-discovery-timeout") from None
+        if self.udp_owners(peer) != ("client",):
+            raise CheckFailed("client-startup-discovery-ownership")
+        self.startup = None
+        self.transport.sendto(f"{peer[0]}:{peer[1]}".encode(), peer)
+        self.startup_answers += 1
+
     def udp_owners(self, peer):
         if peer[0] != LOOPBACK:
             return ()
@@ -505,6 +521,10 @@ class DiscoveryFixture(asyncio.DatagramProtocol):
             self.transport.sendto(data, peer)
             return
         if data == b"hello":
+            if self.startup is not None:
+                if not self.startup.done():
+                    self.startup.set_result(peer)
+                return
             self.hellos += 1
             if self.sealed:
                 self.late_hellos += 1
@@ -851,7 +871,12 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 server_extra.extend(["--server-id", mapping])
                 if profile == "tcp-fallback":
                     server_extra.extend(["--p2p-port", str(bridge[1])])
+            if matrix[2] == "U" and (reuse or dropped):
+                reflector.roles = roles
+                reflector.startup = asyncio.get_running_loop().create_future()
             await spawn(roles, "client", binaries[matrix[2]], [client, *endpoint_args, "-P", endpoint_parent, *client_extra], work)
+            if reflector is not None and reflector.startup is not None:
+                await reflector.answer_client_startup()
             entry_guard.close()
             server_args = [server, *endpoint_args, "-P", server_parent, *server_extra, "-r", route]
             if reuse:
@@ -908,6 +933,10 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 raise CheckFailed("role-exited-during-exchange")
     finally:
         try:
+            if dropped and reflector is not None:
+                report(f"p2p.{profile}.{matrix}.discovery", "INFO",
+                       f"startup-{reflector.startup_answers}.hellos-{reflector.hellos}."
+                       f"answered-peers-{len(reflector.discovery_peers)}.punchers-{len(reflector.punchers)}")
             if reuse and reflector is not None:
                 # Drain discovery before stopping the real bridge, so teardown
                 # cannot cause another registration or another address lookup.
@@ -915,7 +944,8 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 await reflector.drain()
                 stage = f"p2p.{profile}.{matrix}.discovery"
                 report(stage, "INFO",
-                       f"hellos-{reflector.hellos}.answered-peers-{len(reflector.discovery_peers)}."
+                       f"startup-{reflector.startup_answers}.hellos-{reflector.hellos}."
+                       f"answered-peers-{len(reflector.discovery_peers)}."
                        f"hellos-after-seal-{reflector.late_hellos}")
                 if single_session:
                     if reflector.late_hellos:

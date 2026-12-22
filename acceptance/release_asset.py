@@ -15,7 +15,10 @@ import zipfile
 
 def require(ok, criterion):
     if not ok:
-        raise SystemExit(f"stage=release result=FAIL criterion={criterion}")
+        message = f"stage=release result=FAIL criterion={criterion}"
+        if report := os.environ.get("RELEASE_CHECK_REPORT"):
+            Path(report).write_text(message + "\n", encoding="ascii")
+        raise SystemExit(message)
 
 
 def sha256(path):
