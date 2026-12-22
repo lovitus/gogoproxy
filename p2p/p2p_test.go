@@ -1,12 +1,16 @@
 package p2p
 
 import (
+	"crypto/sha1"
+	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pion/stun/v4"
+	kcp "github.com/xtaci/kcp-go/v5"
+	"golang.org/x/crypto/pbkdf2"
 )
 
 func TestHolePunchLocalPeers(t *testing.T) {
@@ -138,6 +142,63 @@ func TestPunchKCPLocalPeers(t *testing.T) {
 	}
 	if string(buf[:n]) != "kcp hello" {
 		t.Fatalf("peer B got %q", string(buf[:n]))
+	}
+}
+
+func TestKCPInteroperatesWithOfficialGoProxyKeyDerivation(t *testing.T) {
+	serverUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverUDP.Close()
+	clientUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+
+	serverConn := &Conn{UDPConn: serverUDP, remote: clientUDP.LocalAddr().(*net.UDPAddr)}
+	clientConn := &Conn{UDPConn: clientUDP, remote: serverUDP.LocalAddr().(*net.UDPAddr)}
+	const key = "official-compat"
+	const conv = 31
+	pass := pbkdf2.Key([]byte(key), []byte("snail007-goproxy"), 4096, 32, sha1.New)
+	block, err := kcp.NewAESBlockCrypt(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	official, err := kcp.NewConn4(conv, serverConn.RemoteAddr(), block, 10, 3, false, filteredPacketConn{serverConn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer official.Close()
+	official.SetStreamMode(true)
+	official.SetWriteDelay(false)
+	official.SetNoDelay(1, 20, 2, 1)
+	official.SetWindowSize(1024, 1024)
+	official.SetMtu(1350)
+
+	candidate, err := NewKCPConn(clientConn, key, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer candidate.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	if err := candidate.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := official.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	const payload = "official KCP key derivation"
+	if _, err := candidate.Write([]byte(payload)); err != nil {
+		t.Fatalf("candidate write: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(official, got); err != nil {
+		t.Fatalf("official read: %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("official read %q, want %q", got, payload)
 	}
 }
 

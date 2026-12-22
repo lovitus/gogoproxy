@@ -434,7 +434,7 @@ func newKCPSession(conn *Conn, key string, conv uint32) (*kcp.UDPSession, error)
 	if conv == 0 {
 		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), key)
 	}
-	pass := pbkdf2.Key([]byte(key), []byte("p2p-kcp-salt"), 4096, 32, sha1.New)
+	pass := pbkdf2.Key([]byte(key), []byte(kcpKeySalt), 4096, 32, sha1.New)
 	block, err := kcp.NewAESBlockCrypt(pass)
 	if err != nil {
 		return nil, err

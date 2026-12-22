@@ -20,6 +20,8 @@ import (
 	"golang.org/x/crypto/pbkdf2"
 )
 
+const kcpKeySalt = "snail007-goproxy"
+
 // MuxKey uses operator-provided material for the AES-128 direct transport.
 func MuxKey(passphrase, file string) ([aes.BlockSize]byte, error) {
 	if file != "" {
@@ -35,7 +37,7 @@ func MuxKey(passphrase, file string) ([aes.BlockSize]byte, error) {
 	if passphrase == "" {
 		passphrase = "default"
 	}
-	return [aes.BlockSize]byte(pbkdf2.Key([]byte(passphrase), []byte("p2p-kcp-salt"), 4096, aes.BlockSize, sha1.New)), nil
+	return [aes.BlockSize]byte(pbkdf2.Key([]byte(passphrase), []byte(kcpKeySalt), 4096, aes.BlockSize, sha1.New)), nil
 }
 
 func mappedEndpoint(address string) (netip.AddrPort, error) {
