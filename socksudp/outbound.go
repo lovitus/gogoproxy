@@ -38,6 +38,12 @@ func (r Outbound) Validate() error {
 func (r Outbound) Associate(ctx context.Context, control net.Conn, server, user, pass, source string, timeout time.Duration) (*Association, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var prebound *net.UDPConn
+	defer func() {
+		if prebound != nil {
+			_ = prebound.Close()
+		}
+	}()
 	if r.Jumper == nil {
 		switch peer := control.RemoteAddr().(type) {
 		case *net.TCPAddr:
@@ -45,10 +51,88 @@ func (r Outbound) Associate(ctx context.Context, control net.Conn, server, user,
 		case *net.UDPAddr:
 			server = peer.String()
 		}
+		var bindIP net.IP
+		if source != "" {
+			ip, err := utils.SourceIP(source)
+			if err != nil {
+				_ = control.Close()
+				return nil, err
+			}
+			if ip.IsValid() {
+				bindIP = net.IP(ip.AsSlice())
+			}
+		} else {
+			switch local := control.LocalAddr().(type) {
+			case *net.TCPAddr:
+				if local.IP != nil && !local.IP.IsUnspecified() {
+					bindIP = local.IP
+				}
+			case *net.UDPAddr:
+				if local.IP != nil && !local.IP.IsUnspecified() {
+					bindIP = local.IP
+				}
+			}
+		}
+		if bindIP != nil {
+			if ip4 := bindIP.To4(); ip4 != nil {
+				bindIP = ip4
+			}
+			if conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0}); err == nil {
+				prebound = conn
+			}
+		}
 	}
-	return associate(ctx, control, server, user, pass, func(ctx context.Context, relay string) (net.Conn, error) {
+	var clientAddr net.Addr
+	if prebound != nil {
+		clientAddr = prebound.LocalAddr()
+	}
+	return associateAddr(ctx, control, server, user, pass, clientAddr, func(ctx context.Context, relay string) (net.Conn, error) {
+		if prebound != nil {
+			firstHop, err := r.Resolver.ResolveAddrFrom(ctx, relay, source)
+			if err != nil {
+				return nil, err
+			}
+			remote, err := net.ResolveUDPAddr("udp", firstHop)
+			if err != nil {
+				return nil, err
+			}
+			local := prebound.LocalAddr().(*net.UDPAddr)
+			sameFamily := (local.IP.To4() != nil) == (remote.IP.To4() != nil)
+			if sameFamily {
+				conn := prebound
+				prebound = nil
+				return &peerUDPConn{UDPConn: conn, remote: remote}, nil
+			}
+			_ = prebound.Close()
+			prebound = nil
+		}
 		return r.Dial(ctx, relay, source, timeout)
 	})
+}
+
+type peerUDPConn struct {
+	*net.UDPConn
+	remote *net.UDPAddr
+}
+
+func (c *peerUDPConn) Read(b []byte) (int, error) {
+	for {
+		n, addr, err := c.UDPConn.ReadFromUDP(b)
+		if err != nil {
+			return 0, err
+		}
+		if addr != nil && addr.Port == c.remote.Port && addr.IP.Equal(c.remote.IP) {
+			return n, nil
+		}
+	}
+}
+
+func (c *peerUDPConn) Write(b []byte) (int, error) {
+	return c.UDPConn.WriteToUDP(b, c.remote)
+}
+
+func (c *peerUDPConn) RemoteAddr() net.Addr {
+	return c.remote
 }
 
 func (r Outbound) Dial(ctx context.Context, target, source string, timeout time.Duration) (net.Conn, error) {

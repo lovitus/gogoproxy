@@ -202,6 +202,53 @@ bind-alias = [%q]
 	}
 }
 
+func TestRHTTPBatchSelectsHealthyBackend(t *testing.T) {
+	dead := freeRHTTPAddr(t)
+	healthy := httptestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "healthy")
+	})
+	defer healthy.Close()
+
+	addr := freeRHTTPAddr(t)
+	configPath := filepath.Join(t.TempDir(), "rhttp.toml")
+	content := fmt.Sprintf(`
+[[host]]
+bind = "http://%s/"
+target = "http://target.test/"
+upstream = "%s %s"
+`, addr, dead, healthy.Addr)
+	if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(Config{
+		ConfigFile:  configPath,
+		Timeout:     2 * time.Second,
+		LBMethod:    "batch",
+		LBTimeout:   time.Second,
+		LBRetryTime: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	for i := range 4 {
+		resp, err := client.Get("http://" + addr + "/ping")
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "healthy" {
+			t.Fatalf("request %d: status=%d body=%q err=%v", i, resp.StatusCode, body, readErr)
+		}
+	}
+}
+
 func TestRHTTPBindPathRequiresConfiguredPrefix(t *testing.T) {
 	backend := httptestServer(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "ok") })
 	defer backend.Close()

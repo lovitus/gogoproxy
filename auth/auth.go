@@ -467,6 +467,9 @@ func (a *FileAuth) watchFile() {
 }
 
 func (a *FileAuth) Close() error {
+	if a == nil {
+		return nil
+	}
 	a.closeOnce.Do(func() { close(a.done) })
 	<-a.closed
 	return nil
@@ -542,6 +545,57 @@ func (a *StaticAuth) AuthenticateResult(user, pass, _ string) (Result, error) {
 		return result, nil
 	}
 	return Result{}, nil
+}
+
+// LocalAuth combines a file authenticator with static CLI user:pass pairs.
+// FileAuth takes precedence for any username present in the file, rejecting
+// wrong passwords without falling back to StaticAuth.
+type LocalAuth struct {
+	file   *FileAuth
+	static *StaticAuth
+}
+
+// NewLocalAuth returns an authenticator combining file and static local users.
+func NewLocalAuth(file *FileAuth, static *StaticAuth) Authenticator {
+	if file == nil {
+		if static == nil {
+			return nil
+		}
+		return static
+	}
+	if static == nil {
+		return file
+	}
+	return &LocalAuth{file: file, static: static}
+}
+
+func (a *LocalAuth) Authenticate(user, pass, srcIP string) (bool, error) {
+	result, err := a.AuthenticateResult(user, pass, srcIP)
+	return result.OK, err
+}
+
+func (a *LocalAuth) AuthenticateResult(user, pass, srcIP string) (Result, error) {
+	if a.file != nil {
+		a.file.mu.RLock()
+		rule, exists := a.file.users[user]
+		a.file.mu.RUnlock()
+		if exists {
+			if subtle.ConstantTimeCompare([]byte(rule.password), []byte(pass)) != 1 {
+				return Result{}, nil
+			}
+			result := rule.result
+			result.OK = true
+			return result, nil
+		}
+	}
+	if a.static != nil {
+		return a.static.AuthenticateResult(user, pass, srcIP)
+	}
+	return Result{}, nil
+}
+
+func (a *LocalAuth) Close() error {
+	return Close(a.file)
 }
 
 func parseUserRule(line string) (string, userRule, error) {

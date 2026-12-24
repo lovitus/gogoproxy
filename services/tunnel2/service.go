@@ -32,6 +32,7 @@ type BridgeConfig struct {
 	KeyFile     string
 	CertBytes   []byte
 	KeyBytes    []byte
+	CABytes     []byte
 	EncryptKey  string
 	Compress    bool
 	KCPKey      string
@@ -101,7 +102,7 @@ func (b *Bridge) Start(ctx context.Context) error {
 		TLSSingle: b.cfg.LocalTLSSingle,
 		Type:     b.cfg.LocalType,
 		CertFile: b.cfg.CertFile, KeyFile: b.cfg.KeyFile,
-		CertBytes: b.cfg.CertBytes, KeyBytes: b.cfg.KeyBytes,
+		CertBytes: b.cfg.CertBytes, KeyBytes: b.cfg.KeyBytes, CABytes: b.cfg.CABytes,
 		EncryptKey: b.cfg.EncryptKey, Compress: b.cfg.Compress,
 		KCPKey: b.cfg.KCPKey, KCPConfig: b.cfg.KCPConfig, Timeout: b.cfg.Timeout,
 	}
@@ -363,6 +364,7 @@ type ServerConfig struct {
 	KeyFile     string
 	CertBytes   []byte
 	KeyBytes    []byte
+	CABytes     []byte
 	EncryptKey  string
 	Compress    bool
 	KCPKey      string
@@ -370,6 +372,7 @@ type ServerConfig struct {
 	Timeout     time.Duration
 	Jumper      string
 	Key         string
+	ServerID    string
 	Rules       []string // "listenAddr@targetAddr"
 	HTTPHosts   []string
 	IsUDP       bool
@@ -398,7 +401,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if len(cfg.Rules) == 0 {
 		return nil, fmt.Errorf("tserver requires at least one route")
 	}
-	id, err := newTunnelID()
+	id := cfg.ServerID
+	if id == "" {
+		var err error
+		id, err = newTunnelID()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sampleReqID, err := newTunnelID()
 	if err != nil {
 		return nil, err
 	}
@@ -407,8 +418,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Both protocols have four-byte destination prefixes and both IDs are 40 bytes.
-		reg := registration{requestKey: requestKey{route.ClientKey, id, id}, role: tunnel2Server, target: "tcp:" + route.TargetAddr}
+		// Both protocols have four-byte destination prefixes and request IDs are 40 bytes.
+		reg := registration{requestKey: requestKey{route.ClientKey, sampleReqID, id}, role: tunnel2Server, target: "tcp:" + route.TargetAddr}
 		if _, err := reg.packet(false); err != nil {
 			return nil, err
 		}
@@ -430,7 +441,7 @@ func (s *Server) Start(ctx context.Context) error {
 	var sessions transport.KCPSessionPool
 	dialer, err := transport.NewDialer(transport.Options{
 		KCPSessions: &sessions, Type: s.cfg.ParentType,
-		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+		CertFile: s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes, CABytes: s.cfg.CABytes,
 		EncryptKey: s.cfg.EncryptKey, Compress: s.cfg.Compress, KCPKey: s.cfg.KCPKey,
 		KCPConfig: s.cfg.KCPConfig, Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper,
 	})
@@ -658,6 +669,7 @@ type ClientConfig struct {
 	KeyFile    string
 	CertBytes  []byte
 	KeyBytes   []byte
+	CABytes    []byte
 	EncryptKey string
 	Compress   bool
 	KCPKey     string
@@ -701,7 +713,7 @@ func (c *TClient) Start(ctx context.Context) error {
 	dialer, err := transport.NewDialer(transport.Options{
 		KCPSessions: &sessions,
 		Type: c.cfg.ParentType, CertFile: c.cfg.CertFile, KeyFile: c.cfg.KeyFile,
-		CertBytes: c.cfg.CertBytes, KeyBytes: c.cfg.KeyBytes,
+		CertBytes: c.cfg.CertBytes, KeyBytes: c.cfg.KeyBytes, CABytes: c.cfg.CABytes,
 		EncryptKey: c.cfg.EncryptKey, Compress: c.cfg.Compress,
 		KCPKey: c.cfg.KCPKey, KCPConfig: c.cfg.KCPConfig, Timeout: c.cfg.Timeout, Jumper: c.cfg.Jumper,
 	})

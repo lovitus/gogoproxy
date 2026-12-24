@@ -37,6 +37,7 @@ type DNSResolver struct {
 	servers       []string
 	ttl           time.Duration
 	interfaceName string
+	hosts         *Hosts
 	nextServer    atomic.Uint64
 	mu            sync.Mutex
 	cache         map[string]dnsCacheEntry
@@ -52,9 +53,23 @@ func NewDNSResolver(servers []string, ttl time.Duration) *DNSResolver {
 }
 
 func NewProxyDNSResolver(servers []string, ttl time.Duration, interfaceName string) (*DNSResolver, error) {
+	return NewProxyDNSResolverWithHosts(servers, ttl, interfaceName, "")
+}
+
+func NewProxyDNSResolverWithHosts(servers []string, ttl time.Duration, interfaceName, hostsSpec string) (*DNSResolver, error) {
 	r := NewDNSResolverInterface(servers, ttl, interfaceName)
 	if r == nil && strings.TrimSpace(interfaceName) != "" {
 		return nil, errors.New("--dns-address is required by --dns-interface")
+	}
+	hosts, err := ParseHosts(hostsSpec)
+	if err != nil {
+		return nil, err
+	}
+	if hosts != nil {
+		if r == nil {
+			r = &DNSResolver{cache: make(map[string]dnsCacheEntry)}
+		}
+		r.hosts = hosts
 	}
 	return r, nil
 }
@@ -96,18 +111,41 @@ func (r *DNSResolver) resolve(ctx context.Context, host string, timeout time.Dur
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
+	if r.hosts != nil {
+		if ips, ok := r.hosts.Lookup(host); ok {
+			return ips, nil
+		}
+	}
 	key, err := normalizeDNSName(host)
 	if err != nil {
 		return nil, err
+	}
+	if len(r.servers) == 0 {
+		if timeout <= 0 || timeout > dnsQueryTimeout {
+			timeout = dnsQueryTimeout
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, key)
+		if err != nil {
+			return nil, err
+		}
+		ips := make([]net.IP, 0, len(addrs))
+		for _, a := range addrs {
+			if a.IP != nil {
+				ips = append(ips, a.IP)
+			}
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve %s: %w", host, errDNSNoRecords)
+		}
+		return ips, nil
 	}
 	r.mu.Lock()
 	previous := r.cache[key]
 	r.mu.Unlock()
 	if time.Now().Before(previous.expire) {
 		return previous.result(key)
-	}
-	if len(r.servers) == 0 {
-		return nil, fmt.Errorf("no DNS servers configured for %s", host)
 	}
 	if timeout <= 0 || timeout > dnsQueryTimeout {
 		timeout = dnsQueryTimeout
@@ -221,6 +259,14 @@ func (r *DNSResolver) ResolveAddrFromTimeout(ctx context.Context, addr, localIP 
 	if err != nil {
 		return "", err
 	}
+	if len(r.servers) == 0 {
+		if r.hosts == nil {
+			return addr, nil
+		}
+		if _, ok := r.hosts.Lookup(host); !ok {
+			return addr, nil
+		}
+	}
 	var source netip.Addr
 	if localIP != "" {
 		source, err = netip.ParseAddr(localIP)
@@ -259,25 +305,40 @@ func (r *DNSResolver) resolveIPForSource(ctx context.Context, host string, sourc
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip}
-	} else if r == nil {
-		ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-	} else {
-		answers, err := r.resolve(ctx, host, timeout)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		for _, answer := range answers {
-			if ip, ok := netip.AddrFromSlice(answer); ok {
-				ips = append(ips, ip.Unmap())
+	} else if r != nil && r.hosts != nil {
+		if answers, ok := r.hosts.Lookup(host); ok {
+			for _, answer := range answers {
+				if ip, ok := netip.AddrFromSlice(answer); ok {
+					ips = append(ips, ip.Unmap())
+				}
+			}
+			if !source.IsValid() && slices.ContainsFunc(ips, netip.Addr.Is4) {
+				ips = slices.DeleteFunc(ips, netip.Addr.Is6)
 			}
 		}
-		if !source.IsValid() && slices.ContainsFunc(ips, netip.Addr.Is4) {
-			ips = slices.DeleteFunc(ips, netip.Addr.Is6)
+	}
+	if len(ips) == 0 {
+		if r == nil || len(r.servers) == 0 {
+			var err error
+			ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+		} else {
+			answers, err := r.resolve(ctx, host, timeout)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			for _, answer := range answers {
+				if ip, ok := netip.AddrFromSlice(answer); ok {
+					ips = append(ips, ip.Unmap())
+				}
+			}
+			if !source.IsValid() && slices.ContainsFunc(ips, netip.Addr.Is4) {
+				ips = slices.DeleteFunc(ips, netip.Addr.Is6)
+			}
+			rand.Shuffle(len(ips), func(i, j int) { ips[i], ips[j] = ips[j], ips[i] })
 		}
-		rand.Shuffle(len(ips), func(i, j int) { ips[i], ips[j] = ips[j], ips[i] })
 	}
 	for _, ip := range ips {
 		ip = ip.Unmap()

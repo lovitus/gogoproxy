@@ -76,6 +76,17 @@ func UnlistedDecision(mode string) Decision {
 // matchDomain returns true if host matches any domain in list using right-suffix matching.
 // e.g. "baidu.com" matches "www.baidu.com", "a.b.baidu.com", "baidu.com".
 func matchDomain(host string, list []string) bool {
+	return matchHostList(host, list, true)
+}
+
+// matchAccessHost matches --only/--stop entries where bare non-wildcard domains
+// require exact equality, while wildcard patterns (*.a.com, **.a.com, ?.a.com)
+// and IP/IP-wildcards retain their documented matching rules.
+func matchAccessHost(host string, list []string) bool {
+	return matchHostList(host, list, false)
+}
+
+func matchHostList(host string, list []string, suffix bool) bool {
 	// Strip port if present
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -98,7 +109,7 @@ func matchDomain(host string, list []string) bool {
 			}
 			continue
 		}
-		if host == d || strings.HasSuffix(host, "."+d) {
+		if host == d || (suffix && strings.HasSuffix(host, "."+d)) {
 			return true
 		}
 	}
@@ -243,10 +254,10 @@ func (f *AccessFilter) Allow(target string) bool {
 		}
 	}
 	if f.onlyConfigured {
-		return matchDomain(host, f.only)
+		return matchAccessHost(host, f.only)
 	}
 	if len(f.stop) > 0 {
-		return !matchDomain(host, f.stop)
+		return !matchAccessHost(host, f.stop)
 	}
 	return true
 }

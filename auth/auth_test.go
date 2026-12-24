@@ -884,3 +884,49 @@ func TestAPIAuthUsesHTTPProxy(t *testing.T) {
 		t.Fatalf("ok=%v proxySawRequest=%v", ok, proxySawRequest)
 	}
 }
+
+func TestLocalAuthCombinesFileAndStaticWithFilePrecedence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-file")
+	content := "alice:filepass:2:1K:http://127.0.0.1:9001\nfileonly:secret:3:2K:\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fa, err := NewFileAuth(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, err := NewStaticAuthStrict([]string{
+		"alice:staticpass:9:9K:http://127.0.0.1:9999",
+		"staticonly:clipass:4:4K:",
+	})
+	if err != nil {
+		_ = fa.Close()
+		t.Fatal(err)
+	}
+	local := NewLocalAuth(fa, sa)
+	t.Cleanup(func() { _ = Close(local) })
+
+	// Duplicate username: FileAuth credentials & policy win.
+	res, err := AuthenticateRequest(local, Request{User: "alice", Pass: "filepass", SrcIP: "127.0.0.1"})
+	if err != nil || !res.OK || res.UserConns != 2 || res.UserRate != 1024 || res.Upstream != "http://127.0.0.1:9001" {
+		t.Fatalf("alice filepass = %+v, err=%v", res, err)
+	}
+	// Duplicate username with StaticAuth password MUST be rejected (no fallback on wrong password).
+	if res, err := AuthenticateRequest(local, Request{User: "alice", Pass: "staticpass", SrcIP: "127.0.0.1"}); err != nil || res.OK {
+		t.Fatalf("alice staticpass unexpectedly succeeded: %+v, err=%v", res, err)
+	}
+	// File-only user works.
+	res, err = AuthenticateRequest(local, Request{User: "fileonly", Pass: "secret", SrcIP: "127.0.0.1"})
+	if err != nil || !res.OK || res.UserConns != 3 || res.UserRate != 2048 {
+		t.Fatalf("fileonly = %+v, err=%v", res, err)
+	}
+	// Static-only user falls back cleanly.
+	res, err = AuthenticateRequest(local, Request{User: "staticonly", Pass: "clipass", SrcIP: "127.0.0.1"})
+	if err != nil || !res.OK || res.UserConns != 4 || res.UserRate != 4096 {
+		t.Fatalf("staticonly = %+v, err=%v", res, err)
+	}
+	// Wrong password on static-only user rejected.
+	if res, err := AuthenticateRequest(local, Request{User: "staticonly", Pass: "wrong", SrcIP: "127.0.0.1"}); err != nil || res.OK {
+		t.Fatalf("staticonly wrong pass unexpectedly succeeded: %+v, err=%v", res, err)
+	}
+}

@@ -32,6 +32,7 @@ func init() {
 	f.StringP("ip-deny", "", "", "IP deny file")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.VarP(&durationValue{15 * time.Second, time.Millisecond}, "timeout", "i", "query timeout (bare values are milliseconds)")
 	f.String("encrypt-key", "", "fallback parent-side AES key")
 	key := f.StringP("parent-key", "Z", "", "parent-side AES key")
@@ -66,6 +67,10 @@ var dnsCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svcdns.Config{
 			LocalAddrs:       mustStringSlice(f, "local"),
 			ParentAddrs:      mustStringSlice(f, "parent"),
@@ -76,6 +81,7 @@ var dnsCmd = &cobra.Command{
 			KeyFile:          mustStr(f, "key"),
 			CertBytes:        certBytes,
 			KeyBytes:         keyBytes,
+			CABytes:          caBytes,
 			Timeout:          mustDuration(f, "timeout"),
 			EncryptKey:       mustStr(f, "encrypt-key"),
 			ParentEncryptKey: mustStr(f, "parent-key"),

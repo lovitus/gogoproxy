@@ -476,7 +476,7 @@ func TestCommandsRejectUndocumentedPositionalArguments(t *testing.T) {
 	commands := []*cobra.Command{
 		agentCmd, bridgeCmd, clientCmd, dnsCmd, httpCmd, keygenCmd, p2pCmd,
 		rhttpCmd, serverCmd, socksCmd, spsCmd, tbridgeCmd, tclientCmd, tcpCmd,
-		toolsCmd, toolsPortCmd, toolsIPCmd, toolsNATTypeCmd, tserverCmd, tunCmd,
+		toolsCmd, toolsPortCmd, toolsIPCmd, toolsNATTypeCmd, toolsS5UDPCmd, tserverCmd, tunCmd,
 		udpCmd, updateCmd,
 	}
 	for _, command := range commands {
@@ -497,6 +497,148 @@ func TestDocumentedJumperSchemesShownInHelp(t *testing.T) {
 		}
 		if !strings.Contains(flag.Usage, "ss://") {
 			t.Fatalf("%s --jumper help omits ss://: %q", command.Name(), flag.Usage)
+		}
+	}
+}
+
+func TestV152AdditiveCompatibilityFlags(t *testing.T) {
+	// --ca on all 12 TLS-capable commands
+	for _, command := range []*cobra.Command{
+		httpCmd, tcpCmd, udpCmd, bridgeCmd, serverCmd, clientCmd,
+		tbridgeCmd, tserverCmd, tclientCmd, socksCmd, spsCmd, dnsCmd,
+	} {
+		if command.Flags().Lookup("ca") == nil {
+			t.Fatalf("%s missing --ca flag", command.Name())
+		}
+	}
+	if tcpCmd.Flags().Lookup("parent-tls-single") == nil {
+		t.Fatal("tcp missing --parent-tls-single")
+	}
+	if rhttpCmd.Flags().Lookup("conf") == nil {
+		t.Fatal("rhttp missing --conf alias")
+	}
+	if keygenCmd.Flags().Lookup("cn") == nil || keygenCmd.Flags().Lookup("days") == nil || keygenCmd.Flags().ShorthandLookup("d") == nil {
+		t.Fatal("keygen missing --cn or -d/--days")
+	}
+	for _, command := range []*cobra.Command{httpCmd, socksCmd, spsCmd} {
+		if command.Flags().Lookup("hosts") == nil {
+			t.Fatalf("%s missing --hosts flag", command.Name())
+		}
+	}
+	for _, command := range []*cobra.Command{bridgeCmd, serverCmd, clientCmd} {
+		for _, name := range []string{"ws-method", "ws-password", "tcps-method", "tcps-password"} {
+			if command.Flags().Lookup(name) == nil {
+				t.Fatalf("%s missing --%s flag", command.Name(), name)
+			}
+		}
+		if got := mustStr(command.Flags(), "tcps-password"); got != defaultTunnelTCPSPassword {
+			t.Fatalf("%s --tcps-password default = %q, want %q", command.Name(), got, defaultTunnelTCPSPassword)
+		}
+	}
+	if tserverCmd.Flags().Lookup("server-id") == nil {
+		t.Fatal("tserver missing --server-id")
+	}
+	if udpCmd.Flags().Lookup("gc-interval") == nil || udpCmd.Flags().ShorthandLookup("i") == nil {
+		t.Fatal("udp missing -i/--gc-interval")
+	}
+	if got := mustDuration(udpCmd.Flags(), "gc-interval"); got != 60*time.Second {
+		t.Fatalf("udp --gc-interval default = %v, want 60s", got)
+	}
+	if p2pCmd.Flags().Lookup("kcp-method") == nil {
+		t.Fatal("p2p missing KCP tuning flags")
+	}
+	usage := httpCmd.Flags().Lookup("kcp-method").Usage
+	for _, method := range []string{"aes", "aes-128", "aes-192", "salsa20", "blowfish", "twofish", "cast5", "3des", "tea", "xtea", "xor", "sm4", "none"} {
+		if !strings.Contains(usage, method) {
+			t.Errorf("--kcp-method usage %q missing method %q", usage, method)
+		}
+	}
+
+	// Root persistent diagnostic flags
+	for _, name := range []string{"trace", "pprof", "debugger", "debug-dir"} {
+		if rootCmd.PersistentFlags().Lookup(name) == nil {
+			t.Fatalf("root missing persistent --%s flag", name)
+		}
+	}
+	// HTTP & SPS header tuning and Proxy-Host control
+	for _, command := range []*cobra.Command{httpCmd, spsCmd} {
+		for _, name := range []string{"http-header-buffer", "http-header-timeout", "disable-proxy-host"} {
+			if command.Flags().Lookup(name) == nil {
+				t.Fatalf("%s missing --%s flag", command.Name(), name)
+			}
+		}
+	}
+	// SOCKS & SPS UDP cache and key rule flags
+	for _, command := range []*cobra.Command{socksCmd, spsCmd} {
+		for _, name := range []string{"udp-port-cache", "udp-key-rule"} {
+			if command.Flags().Lookup(name) == nil {
+				t.Fatalf("%s missing --%s flag", command.Name(), name)
+			}
+		}
+	}
+	if spsCmd.Flags().Lookup("ssudp-addr") == nil {
+		t.Fatal("sps missing --ssudp-addr")
+	}
+	// -I / --check-parent-interval on http, tcp, udp
+	for _, command := range []*cobra.Command{httpCmd, tcpCmd, udpCmd} {
+		if command.Flags().Lookup("check-parent-interval") == nil {
+			t.Fatalf("%s missing --check-parent-interval", command.Name())
+		}
+		if sh := command.Flags().ShorthandLookup("I"); sh == nil || sh.Name != "check-parent-interval" {
+			t.Fatalf("%s shorthand -I = %v, want check-parent-interval", command.Name(), sh)
+		}
+	}
+	// SSH host-key verification flags on http, socks, sps
+	for _, command := range []*cobra.Command{httpCmd, socksCmd, spsCmd} {
+		for _, name := range []string{"ssh-known-hosts", "ssh-host-key-sha256"} {
+			if command.Flags().Lookup(name) == nil {
+				t.Fatalf("%s missing --%s flag", command.Name(), name)
+			}
+		}
+	}
+	// tools s5udp flags
+	for _, command := range []*cobra.Command{toolsCmd, toolsS5UDPCmd} {
+		for _, name := range []string{"s5addr", "s5dns", "s5domain"} {
+			if command.Flags().Lookup(name) == nil {
+				t.Fatalf("%s missing --%s flag", command.CommandPath(), name)
+			}
+		}
+	}
+	// batch LB method documented in --lb-method usage
+	for _, command := range []*cobra.Command{httpCmd, socksCmd, spsCmd, tcpCmd, rhttpCmd} {
+		flag := command.Flags().Lookup("lb-method")
+		if flag == nil || !strings.Contains(flag.Usage, "batch") {
+			t.Fatalf("%s --lb-method usage %v does not list batch", command.Name(), flag)
+		}
+	}
+	// Tunnel timeout shorthands: -i on bridge/server/client, -t on udp/tserver/tclient
+	for _, command := range []*cobra.Command{bridgeCmd, serverCmd, clientCmd} {
+		if sh := command.Flags().ShorthandLookup("i"); sh == nil || sh.Name != "timeout" {
+			t.Fatalf("%s shorthand -i = %v, want timeout", command.Name(), sh)
+		}
+	}
+	for _, command := range []*cobra.Command{udpCmd, tserverCmd, tclientCmd} {
+		if sh := command.Flags().ShorthandLookup("t"); sh == nil || sh.Name != "timeout" {
+			t.Fatalf("%s shorthand -t = %v, want timeout", command.Name(), sh)
+		}
+	}
+	// tcp WS cipher shorthands (-a, -d, -A; -D stays --daemon)
+	for short, want := range map[string]string{
+		"a": "local-ws-method",
+		"d": "local-ws-password",
+		"A": "parent-ws-method",
+	} {
+		if sh := tcpCmd.Flags().ShorthandLookup(short); sh == nil || sh.Name != want {
+			t.Fatalf("tcp shorthand -%s = %v, want %s", short, sh, want)
+		}
+	}
+	// -f / --forever on tun, agent, p2p
+	for _, command := range []*cobra.Command{tunCmd, agentCmd, p2pCmd} {
+		if command.Flags().Lookup("forever") == nil {
+			t.Fatalf("%s missing --forever", command.Name())
+		}
+		if sh := command.Flags().ShorthandLookup("f"); sh == nil || sh.Name != "forever" {
+			t.Fatalf("%s shorthand -f = %v, want forever", command.Name(), sh)
 		}
 	}
 }

@@ -75,10 +75,33 @@ func Connect(conn net.Conn, address []byte, port uint16, user, pass string) (net
 // UDPAssociate preserves a domain-valued relay address for the dialer's DNS
 // policy. A wildcard refers to the SOCKS server, even behind another proxy.
 func UDPAssociate(conn net.Conn, server, user, pass string) (string, error) {
+	return UDPAssociateAddr(conn, server, user, pass, nil)
+}
+
+// UDPAssociateAddr sends a SOCKS5 UDP ASSOCIATE request declaring clientAddr
+// when provided (required by strict RFC 1928 servers such as goproxy v15.2
+// without --udp-compat), falling back to 0.0.0.0:0 otherwise.
+func UDPAssociateAddr(conn net.Conn, server, user, pass string, clientAddr net.Addr) (string, error) {
 	if err := Negotiate(conn, user, pass); err != nil {
 		return "", err
 	}
-	if err := utils.WriteFull(conn, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+	req := []byte{5, 3, 0}
+	if ua, ok := clientAddr.(*net.UDPAddr); ok && ua != nil && ua.Port > 0 && ua.Port <= 65535 {
+		if ip4 := ua.IP.To4(); ip4 != nil {
+			req = append(req, socks.AtypIPv4)
+			req = append(req, ip4...)
+			req = binary.BigEndian.AppendUint16(req, uint16(ua.Port))
+		} else if ip16 := ua.IP.To16(); ip16 != nil {
+			req = append(req, socks.AtypIPv6)
+			req = append(req, ip16...)
+			req = binary.BigEndian.AppendUint16(req, uint16(ua.Port))
+		} else {
+			req = append(req, socks.AtypIPv4, 0, 0, 0, 0, 0, 0)
+		}
+	} else {
+		req = append(req, socks.AtypIPv4, 0, 0, 0, 0, 0, 0)
+	}
+	if err := utils.WriteFull(conn, req); err != nil {
 		return "", err
 	}
 	addr, err := readBound(conn)

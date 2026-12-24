@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import http.server
 import json
@@ -12,6 +13,7 @@ import selectors
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -74,6 +76,27 @@ class TCPOrigin(socketserver.BaseRequestHandler):
             self.request.sendall(self.client_address[0].encode() + b"/" + request)
 
 
+class TCPDigestOrigin(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(20)
+        head = bytearray()
+        while len(head) < 8:
+            part = self.request.recv(8 - len(head))
+            if not part:
+                return
+            head.extend(part)
+        (expected,) = struct.unpack("!Q", bytes(head))
+        hasher = hashlib.sha256()
+        remaining = expected
+        while remaining > 0:
+            chunk = self.request.recv(min(65536, remaining))
+            if not chunk:
+                return
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        self.request.sendall(hasher.digest())
+
+
 class UDPOrigin(socketserver.BaseRequestHandler):
     def handle(self):
         payload, sock = self.request
@@ -89,7 +112,8 @@ def serve_peer():
             stack.enter_context(impl((TARGET, 0), handler))
             for impl, handler in ((socketserver.TCPServer, TCPOrigin),
                                   (socketserver.UDPServer, UDPOrigin),
-                                  (socketserver.UDPServer, UDPOrigin))
+                                  (socketserver.UDPServer, UDPOrigin),
+                                  (socketserver.TCPServer, TCPDigestOrigin))
         ]
         for origin in origins:
             threading.Thread(target=origin.serve_forever, daemon=True).start()
@@ -121,13 +145,65 @@ def tcp_udp_roundtrip(ports, via_socks):
             verify(stream.read(4096), token)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(6)
-        requests = {port: secrets.token_bytes(103) for port in ports[1:]}
+        requests = {port: secrets.token_bytes(103) for port in ports[1:3]}
         for port, payload in requests.items():
             sock.sendto(payload, (TARGET, port))
-        for _ in ports[1:]:
+        for _ in ports[1:3]:
             reply, (addr, port) = sock.recvfrom(4096)
             check(addr == TARGET and port in requests, "udp-reply-source")
             verify(reply, requests.pop(port))
+
+
+def tun_perf_benchmark(ports, stack):
+    total_bytes = 8 * 1024 * 1024
+    block = secrets.token_bytes(1024 * 1024)
+    view = memoryview(block)
+    hasher = hashlib.sha256()
+    with socket.create_connection((TARGET, ports[3]), timeout=20) as conn:
+        conn.settimeout(20)
+        with contextlib.suppress(OSError):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        t0 = time.perf_counter()
+        conn.sendall(struct.pack("!Q", total_bytes))
+        sent = 0
+        while sent < total_bytes:
+            off = sent % len(block)
+            step = min(65536, len(block) - off, total_bytes - sent)
+            chunk = view[off : off + step]
+            hasher.update(chunk)
+            conn.sendall(chunk)
+            sent += step
+        digest = bytearray()
+        while len(digest) < 32:
+            part = conn.recv(32 - len(digest))
+            check(bool(part), "tun-perf-tcp-truncated")
+            digest.extend(part)
+        elapsed = max(time.perf_counter() - t0, 1e-6)
+    check(bytes(digest) == hasher.digest(), "tun-perf-sha-mismatch")
+    mbps = (total_bytes / (1024.0 * 1024.0)) / elapsed
+    print(f"stage=tun.{stack}-tcp-throughput.L result=INFO criterion=l-{mbps:.2f}mbps-8mib-{elapsed:.2f}s", flush=True)
+
+    pad = secrets.token_bytes(252)
+    latencies = []
+    prefix = LOCAL.encode() + b"/"
+    udp_count = 100
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(10)
+        t0 = time.perf_counter()
+        for seq in range(udp_count):
+            payload = struct.pack("!I", seq) + pad
+            t_pkt = time.perf_counter()
+            sock.sendto(payload, (TARGET, ports[1]))
+            reply, (addr, port) = sock.recvfrom(4096)
+            check(addr == TARGET and port == ports[1], "tun-perf-udp-source")
+            check(reply == prefix + payload, "tun-perf-udp-payload")
+            latencies.append(time.perf_counter() - t_pkt)
+        udp_elapsed = max(time.perf_counter() - t0, 1e-6)
+    ordered = sorted(latencies)
+    idx = min(len(ordered) - 1, max(0, int(0.95 * len(ordered) + 0.999999) - 1))
+    p95_ms = ordered[idx] * 1000.0
+    pps = udp_count / udp_elapsed
+    print(f"stage=tun.{stack}-udp-rps.L result=INFO criterion=l-{pps:.1f}pps-p95-{p95_ms:.2f}ms-100pkts", flush=True)
 
 
 def exercise_bind_aliases(candidate, tcp_port, ns):
@@ -369,10 +445,10 @@ def exercise_socks_udp_ingress(candidate, service, shared):
     print(f"stage=bind.{service}.udp.{mode} result=PASS criterion=two-ingresses-one-client-and-traffic", flush=True)
 
 
-def exercise(candidate, ports, stack, via_socks):
+def exercise(candidate, ports, stack, via_socks, socks5_addr=None):
     args = [candidate, "tun", "--stack", stack, "--name", TUN, "--auto-route"]
     if via_socks:
-        args.extend(["--socks5", PEER + ":1080"])
+        args.extend(["--socks5", socks5_addr or (PEER + ":1080")])
     baseline = rules()
     with child(args) as proc:
         # An older CLI may lack the readiness message. In that case evaluate
@@ -393,6 +469,8 @@ def exercise(candidate, ports, stack, via_socks):
         before = rx_packets()
         tcp_udp_roundtrip(ports, via_socks)
         check(rx_packets() > before, "tun-return-path")
+        if stack in ("mixed", "gvisor") and not via_socks:
+            tun_perf_benchmark(ports, stack)
         add_sentinel(9001, "203.0.113.99")
         proc.send_signal(signal.SIGTERM)
         check(proc.wait(timeout=5) == 0, "tun-graceful-exit")
@@ -451,6 +529,19 @@ def suite(candidate, host_namespace, family):
                     exercise(candidate, ports, stack, via_socks)
                     mode = "socks" if via_socks else "direct"
                     print(f"stage=tun.{stack}.{mode} result=PASS criterion=tcp-udp-egress-and-rollback", flush=True)
+        auth_user = "tunuser"
+        auth_pass = secrets.token_hex(12)
+        with child(ns + [candidate, "socks", "-t", "tcp", "-p", PEER + ":1081",
+                         "-a", f"{auth_user}:{auth_pass}", "--udp"]) as auth_socks:
+            check(b"listening" in line(auth_socks).lower(), "socks-auth-listener")
+            # Confirm the upstream genuinely rejects anonymous SOCKS5 connections.
+            with socket.create_connection((PEER, 1081), timeout=4) as probe, probe.makefile("rb") as stream:
+                probe.sendall(b"\x05\x01\x00")
+                check(stream.read(2) == b"\x05\xff", "socks-auth-anonymous-rejected")
+            exercise(candidate, ports, "system", True, socks5_addr=f"{auth_user}:{auth_pass}@{PEER}:1081")
+            print("stage=tun.system.socks-auth result=PASS criterion=authenticated-socks-tcp-udp-egress-and-rollback", flush=True)
+            exercise(candidate, ports, "gvisor", True, socks5_addr=f"socks5://{auth_user}:{auth_pass}@{PEER}:1081")
+            print("stage=tun.gvisor.socks-auth-url result=PASS criterion=authenticated-socks-url-tcp-udp-egress-and-rollback", flush=True)
 
 
 if __name__ == "__main__":

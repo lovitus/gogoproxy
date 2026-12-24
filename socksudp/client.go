@@ -13,6 +13,17 @@ import (
 	"goproxy/utils"
 )
 
+// ErrStaleAssociation indicates that a pooled association was closed before
+// the datagram was written and the exchange can be retried on a fresh one.
+var ErrStaleAssociation = errors.New("socks5 UDP association closed before write")
+
+var udpReadPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
+
 // Association is a client-side SOCKS5 UDP association.
 type Association struct {
 	control  net.Conn
@@ -31,7 +42,97 @@ func DialAssociation(ctx context.Context, proxyAddr string, timeout time.Duratio
 // DialAssociationWithDialer uses the same egress and DNS policy for both the
 // TCP control channel and the connected UDP socket.
 func DialAssociationWithDialer(ctx context.Context, proxyAddr string, timeout time.Duration, dialer *net.Dialer) (*Association, error) {
-	return dialAssociation(ctx, proxyAddr, timeout, "", "", dialer.DialContext)
+	return DialAssociationAuthWithDialer(ctx, proxyAddr, "", "", timeout, dialer)
+}
+
+// DialAssociationAuthWithDialer creates an optionally authenticated SOCKS5 UDP
+// association using dialer for both the TCP control connection and UDP relay.
+// When dialer.LocalAddr is unset, it pre-binds a local UDP socket matching the
+// TCP control local IP so strict RFC 1928 servers (such as goproxy v15.2
+// without --udp-compat) receive the actual client UDP address.
+func DialAssociationAuthWithDialer(ctx context.Context, proxyAddr, user, pass string, timeout time.Duration, dialer *net.Dialer) (*Association, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{}
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	control, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, fmt.Errorf("socks5 UDP control: %w", err)
+	}
+	var prebound *net.UDPConn
+	defer func() {
+		if prebound != nil {
+			_ = prebound.Close()
+		}
+	}()
+	if dialer.LocalAddr == nil {
+		if local, ok := control.LocalAddr().(*net.TCPAddr); ok && local.IP != nil && !local.IP.IsUnspecified() {
+			bindIP := local.IP
+			if ip4 := bindIP.To4(); ip4 != nil {
+				bindIP = ip4
+			}
+			lc := net.ListenConfig{Control: dialer.Control}
+			if pc, err := lc.ListenPacket(ctx, "udp", net.JoinHostPort(bindIP.String(), "0")); err == nil {
+				if udpConn, ok := pc.(*net.UDPConn); ok {
+					prebound = udpConn
+				} else {
+					_ = pc.Close()
+				}
+			} else {
+				utils.Debug("socks5 UDP pre-bind %s: %v", bindIP, err)
+			}
+		}
+	}
+	var clientAddr net.Addr
+	if prebound != nil {
+		clientAddr = prebound.LocalAddr()
+	}
+	return associateAddr(ctx, control, control.RemoteAddr().String(), user, pass, clientAddr, func(ctx context.Context, relay string) (net.Conn, error) {
+		if prebound != nil {
+			remote, err := resolveRelayUDPAddr(ctx, dialer.Resolver, relay)
+			if err == nil {
+				local := prebound.LocalAddr().(*net.UDPAddr)
+				sameFamily := (local.IP.To4() != nil) == (remote.IP.To4() != nil)
+				if sameFamily {
+					conn := prebound
+					prebound = nil
+					return &peerUDPConn{UDPConn: conn, remote: remote}, nil
+				}
+			}
+			_ = prebound.Close()
+			prebound = nil
+		}
+		return dialer.DialContext(ctx, "udp", relay)
+	})
+}
+
+func resolveRelayUDPAddr(ctx context.Context, resolver *net.Resolver, relay string) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(relay)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.LookupPort("udp", portStr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: port}, nil
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	addrs, err := resolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no IP addresses for relay %q", host)
+	}
+	return &net.UDPAddr{IP: addrs[0].IP, Port: port, Zone: addrs[0].Zone}, nil
 }
 
 func dialAssociation(ctx context.Context, proxyAddr string, timeout time.Duration, user, pass string, dial func(context.Context, string, string) (net.Conn, error)) (*Association, error) {
@@ -50,6 +151,10 @@ func dialAssociation(ctx context.Context, proxyAddr string, timeout time.Duratio
 }
 
 func associate(ctx context.Context, control net.Conn, server, user, pass string, dialRelay func(context.Context, string) (net.Conn, error)) (*Association, error) {
+	return associateAddr(ctx, control, server, user, pass, nil, dialRelay)
+}
+
+func associateAddr(ctx context.Context, control net.Conn, server, user, pass string, clientAddr net.Addr, dialRelay func(context.Context, string) (net.Conn, error)) (*Association, error) {
 	fail := func(err error) (*Association, error) {
 		_ = control.Close()
 		return nil, err
@@ -60,7 +165,7 @@ func associate(ctx context.Context, control net.Conn, server, user, pass string,
 	if err := control.SetDeadline(deadline); err != nil {
 		return fail(err)
 	}
-	relay, err := wire.UDPAssociate(control, server, user, pass)
+	relay, err := wire.UDPAssociateAddr(control, server, user, pass, clientAddr)
 	if err != nil {
 		return fail(err)
 	}
@@ -80,26 +185,43 @@ func associate(ctx context.Context, control net.Conn, server, user, pass string,
 	lifetime, cancel := context.WithCancel(context.Background())
 	a := &Association{control: control, packet: packet, lifetime: lifetime, cancel: cancel}
 	go func() {
-		// The association ends when the control connection closes (RFC 1928).
-		var b [1]byte
-		_, _ = control.Read(b[:])
-		_ = a.Close()
+		// The association ends only when the control connection closes (RFC 1928).
+		// Ignore keepalive bytes sent on the control channel (e.g. goproxy v15.2 writes 0x00).
+		var b [64]byte
+		for {
+			if _, err := control.Read(b[:]); err != nil {
+				_ = a.Close()
+				return
+			}
+		}
 	}()
 	return a, nil
 }
 
 // WriteTo sends payload to target through the association.
 func (a *Association) WriteTo(payload []byte, target string) (int, error) {
-	header, err := BuildHeader(target)
+	bufPtr := udpPacketPool.Get().(*[]byte)
+	packet, err := appendHeader((*bufPtr)[:0], target)
 	if err != nil {
+		if cap(*bufPtr) <= 4096 {
+			udpPacketPool.Put(bufPtr)
+		}
 		return 0, err
 	}
-	if len(payload) > maxUDPPayloadSize-len(header) {
+	if len(payload) > maxUDPPayloadSize-len(packet) {
+		if cap(packet) <= 4096 {
+			*bufPtr = packet[:0]
+			udpPacketPool.Put(bufPtr)
+		}
 		return 0, fmt.Errorf("socks5 UDP payload too large: %d", len(payload))
 	}
-	packet := make([]byte, 0, len(header)+len(payload))
-	packet = append(packet, header...)
 	packet = append(packet, payload...)
+	defer func() {
+		if cap(packet) <= 4096 {
+			*bufPtr = packet[:0]
+			udpPacketPool.Put(bufPtr)
+		}
+	}()
 	n, err := a.packet.Write(packet)
 	if err != nil {
 		return 0, err
@@ -123,12 +245,18 @@ func (a *Association) ReadFrom(payload []byte) (int, string, error) {
 }
 
 func (a *Association) readDatagram() (string, []byte, error) {
-	packet := make([]byte, 65535)
+	bufPtr := udpReadPool.Get().(*[]byte)
+	defer udpReadPool.Put(bufPtr)
+	packet := *bufPtr
 	n, err := a.packet.Read(packet)
 	if err != nil {
 		return "", nil, err
 	}
-	return SplitDatagram(packet[:n])
+	target, body, err := SplitDatagram(packet[:n])
+	if err != nil {
+		return "", nil, err
+	}
+	return target, append([]byte(nil), body...), nil
 }
 
 // Exchange accounts for one payload after a full datagram write to the relay.
@@ -173,6 +301,82 @@ func (a *Association) ExchangeRetry(ctx context.Context, target string, payload 
 	return a.readDatagram()
 }
 
+// ExchangeCached performs one UDP datagram exchange on a pooled association.
+// Caller cancellation interrupts packet I/O via SetDeadline rather than closing
+// the association directly; reusable is true only if the exchange succeeded,
+// the control channel is still alive, and the deadline was cleared cleanly.
+func (a *Association) ExchangeCached(ctx context.Context, target string, payload []byte, timeout time.Duration, upstream string, retryBudget *utils.ByteRateLimiter) (from string, reply []byte, reusable bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, false, err
+	}
+	if !a.Alive() {
+		return "", nil, false, fmt.Errorf("%w: %w", ErrStaleAssociation, net.ErrClosed)
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = a.SetDeadline(time.Now())
+		close(interrupted)
+	})
+	stopped := false
+	waitStop := func() {
+		if !stopped {
+			stopped = true
+			if !stop() {
+				<-interrupted
+			}
+		}
+	}
+	defer waitStop()
+
+	// Switching egress can flush the previous traffic report synchronously.
+	TrackOutbound(ctx, a.packet, upstream)
+	refund := func() {}
+	if retryBudget != nil {
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		stopLifetime := context.AfterFunc(a.lifetime, cancelWait)
+		var reserveErr error
+		refund, reserveErr = retryBudget.ReserveContext(waitCtx, len(payload))
+		stopLifetime()
+		cancelWait()
+		if reserveErr != nil {
+			if callerErr := ctx.Err(); callerErr != nil {
+				return "", nil, false, callerErr
+			}
+			return "", nil, false, fmt.Errorf("%w: %w", ErrStaleAssociation, net.ErrClosed)
+		}
+	}
+	if err := a.SetDeadline(time.Now().Add(timeout)); err != nil {
+		refund()
+		if ctx.Err() == nil && (!a.Alive() || errors.Is(err, net.ErrClosed)) {
+			return "", nil, false, fmt.Errorf("%w: %w", ErrStaleAssociation, err)
+		}
+		return "", nil, false, err
+	}
+	if err = ctx.Err(); err == nil {
+		_, err = a.WriteTo(payload, target)
+	}
+	if err != nil {
+		refund()
+		if ctx.Err() == nil && (!a.Alive() || errors.Is(err, net.ErrClosed)) {
+			return "", nil, false, fmt.Errorf("%w: %w", ErrStaleAssociation, err)
+		}
+		return "", nil, false, err
+	}
+	CountUpload(ctx, len(payload))
+	from, reply, err = a.readDatagram()
+	waitStop()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if ctx.Err() != nil || !a.Alive() {
+		return from, reply, false, nil
+	}
+	return from, reply, true, nil
+}
+
 func (a *Association) SetDeadline(deadline time.Time) error {
 	return a.packet.SetDeadline(deadline)
 }
@@ -180,6 +384,8 @@ func (a *Association) SetDeadline(deadline time.Time) error {
 func (a *Association) SetReadDeadline(t time.Time) error  { return a.packet.SetReadDeadline(t) }
 func (a *Association) SetWriteDeadline(t time.Time) error { return a.packet.SetWriteDeadline(t) }
 func (a *Association) LocalAddr() net.Addr                { return a.packet.LocalAddr() }
+func (a *Association) RemoteAddr() net.Addr               { return a.packet.RemoteAddr() }
+func (a *Association) Alive() bool                        { return a != nil && a.lifetime.Err() == nil }
 
 func (a *Association) Close() error {
 	a.once.Do(func() {

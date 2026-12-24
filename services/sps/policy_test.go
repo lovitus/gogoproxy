@@ -179,3 +179,30 @@ func TestSPSHTTPAuthRequestUsesHTTPServiceWithSPSFlag(t *testing.T) {
 		t.Fatalf("auth calls = %d, want 1", got)
 	}
 }
+
+func TestSPSCombinesAuthFileAndAuthPairs(t *testing.T) {
+	authFile := filepath.Join(t.TempDir(), "auth-file")
+	if err := os.WriteFile(authFile, []byte("alice:filepass:2:1K:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(Config{
+		AuthFile:  authFile,
+		AuthPairs: []string{"alice:clipass:9:9K:", "cliuser:cpass:4:2K:"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	res, err := auth.AuthenticateRequest(svc.authn, auth.Request{User: "alice", Pass: "filepass", SrcIP: "127.0.0.1", SPS: true})
+	if err != nil || !res.OK || res.UserConns != 2 || res.UserRate != 1024 {
+		t.Fatalf("duplicate user filepass = %+v, err=%v", res, err)
+	}
+	if res, err := auth.AuthenticateRequest(svc.authn, auth.Request{User: "alice", Pass: "clipass", SrcIP: "127.0.0.1", SPS: true}); err != nil || res.OK {
+		t.Fatalf("duplicate user clipass should fail: %+v, err=%v", res, err)
+	}
+	res, err = auth.AuthenticateRequest(svc.authn, auth.Request{User: "cliuser", Pass: "cpass", SrcIP: "127.0.0.1", SPS: true})
+	if err != nil || !res.OK || res.UserConns != 4 || res.UserRate != 2048 {
+		t.Fatalf("cliuser = %+v, err=%v", res, err)
+	}
+}

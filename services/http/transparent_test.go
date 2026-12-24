@@ -106,3 +106,71 @@ func captureTLSClientHello(t *testing.T, serverName string) []byte {
 	<-errCh
 	return append([]byte(nil), buf[:n]...)
 }
+
+func TestTransparentHTTP10WithoutHostFallsBackToOriginalDst(t *testing.T) {
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	originDone := make(chan error, 1)
+	go func() {
+		conn, err := origin.Accept()
+		if err != nil {
+			originDone <- err
+			return
+		}
+		defer conn.Close()
+		req, err := nethttp.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			originDone <- err
+			return
+		}
+		if req.URL.Path != "/http10" {
+			originDone <- fmt.Errorf("unexpected path %q", req.URL.Path)
+			return
+		}
+		_, err = io.WriteString(conn, "HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\npong")
+		originDone <- err
+	}()
+
+	svc, err := New(Config{
+		LocalAddrs: []string{"127.0.0.1:0"},
+		LocalType:  "tcp",
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.originalDst = func(net.Conn) (string, error) {
+		return origin.Addr().String(), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	client, err := net.Dial("tcp", svc.listeners[0].Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(client, "GET /http10 HTTP/1.0\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := nethttp.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != nethttp.StatusOK || string(body) != "pong" {
+		t.Fatalf("HTTP/1.0 transparent response = %d %q, err=%v", resp.StatusCode, body, err)
+	}
+	if err := <-originDone; err != nil {
+		t.Fatal(err)
+	}
+}

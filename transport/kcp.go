@@ -64,6 +64,16 @@ func DefaultKCPConfig(key string) KCPConfig {
 	return defaultKCPConfig(key)
 }
 
+// ApplyKCPMode fills NoDelay/Interval/Resend/NoCongestion from cfg.Mode unless manual.
+func ApplyKCPMode(cfg *KCPConfig) {
+	applyKCPMode(cfg)
+}
+
+// ValidateKCPConfig checks KCP tuning bounds.
+func ValidateKCPConfig(cfg KCPConfig) error {
+	return validateKCPConfig(cfg)
+}
+
 func applyKCPMode(cfg *KCPConfig) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
 	case "fast3":
@@ -239,9 +249,13 @@ func (l *kcpListener) Listen(_ context.Context, addr string) (net.Listener, erro
 }
 
 func newKCPBlock(cfg KCPConfig) (kcp.BlockCrypt, error) {
-	key := []byte(cfg.Key)
-	pass := pbkdf2.Key(key, key, 4096, 32, sha1.New)
-	switch strings.ToLower(strings.TrimSpace(cfg.Crypt)) {
+	return NewKCPBlockWithSalt(cfg.Crypt, []byte(cfg.Key), []byte(cfg.Key))
+}
+
+// NewKCPBlockWithSalt derives a KCP block cipher from key and salt for any of the 13 supported methods.
+func NewKCPBlockWithSalt(crypt string, key, salt []byte) (kcp.BlockCrypt, error) {
+	pass := pbkdf2.Key(key, salt, 4096, 32, sha1.New)
+	switch strings.ToLower(strings.TrimSpace(crypt)) {
 	case "aes", "":
 		return kcp.NewAESBlockCrypt(pass[:32])
 	case "aes-128":
@@ -269,7 +283,7 @@ func newKCPBlock(cfg KCPConfig) (kcp.BlockCrypt, error) {
 	case "none", "noop":
 		return kcp.NewNoneBlockCrypt(pass)
 	default:
-		return nil, fmt.Errorf("unsupported kcp crypt method %q", cfg.Crypt)
+		return nil, fmt.Errorf("unsupported kcp crypt method %q", crypt)
 	}
 }
 

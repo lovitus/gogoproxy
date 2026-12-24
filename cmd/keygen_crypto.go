@@ -31,11 +31,15 @@ func resolveCertificateCommonName(requested string) (string, error) {
 }
 
 func generateSelfSignedCertificate(prefix, commonName string) error {
+	return generateSelfSignedCertificateWithDays(prefix, commonName, defaultKeygenDays)
+}
+
+func generateSelfSignedCertificateWithDays(prefix, commonName string, days int) error {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate key: %w", err)
 	}
-	tmpl, err := newCertificateTemplate(commonName, true)
+	tmpl, err := newCertificateTemplate(commonName, true, days)
 	if err != nil {
 		return err
 	}
@@ -47,6 +51,10 @@ func generateSelfSignedCertificate(prefix, commonName string) error {
 }
 
 func signCertificate(caPrefix, childPrefix, commonName string) error {
+	return signCertificateWithDays(caPrefix, childPrefix, commonName, defaultKeygenDays)
+}
+
+func signCertificateWithDays(caPrefix, childPrefix, commonName string, days int) error {
 	caCert, err := loadCertificate(caPrefix + ".crt")
 	if err != nil {
 		return err
@@ -70,7 +78,7 @@ func signCertificate(caPrefix, childPrefix, commonName string) error {
 	if err != nil {
 		return fmt.Errorf("generate child key: %w", err)
 	}
-	tmpl, err := newCertificateTemplate(commonName, false)
+	tmpl, err := newCertificateTemplate(commonName, false, days)
 	if err != nil {
 		return err
 	}
@@ -87,17 +95,21 @@ func signCertificate(caPrefix, childPrefix, commonName string) error {
 	return writeCertificatePair(childPrefix, certDER, childKey)
 }
 
-func newCertificateTemplate(commonName string, isCA bool) (*x509.Certificate, error) {
+func newCertificateTemplate(commonName string, isCA bool, days int) (*x509.Certificate, error) {
+	if days <= 0 {
+		return nil, fmt.Errorf("certificate validity days must be positive, got %d", days)
+	}
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
 		return nil, fmt.Errorf("generate serial number: %w", err)
 	}
+	notBefore := time.Now().Add(-time.Hour)
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: commonName},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		NotBefore:             notBefore,
+		NotAfter:              notBefore.AddDate(0, 0, days),
 		BasicConstraintsValid: true,
 		IsCA:                  isCA,
 		KeyUsage:              x509.KeyUsageDigitalSignature,

@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -74,5 +76,85 @@ func TestMustCertBytesRejectsMalformedBase64(t *testing.T) {
 	flags.String("key", "plain.key", "")
 	if _, _, err := mustCertBytes(flags); err == nil {
 		t.Fatal("expected malformed base64 certificate error")
+	}
+}
+
+func TestMustCABytesFileAndBase64(t *testing.T) {
+	caData := []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caFile, caData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	flags := pflag.NewFlagSet("ca", pflag.ContinueOnError)
+	addTLSCAFlag(flags)
+	if got, err := mustCABytes(flags); err != nil || got != nil {
+		t.Fatalf("empty --ca = %q, err=%v", got, err)
+	}
+	if err := flags.Set("ca", caFile); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mustCABytes(flags); err != nil || !reflect.DeepEqual(got, caData) {
+		t.Fatalf("file --ca = %q, err=%v", got, err)
+	}
+	if err := flags.Set("ca", "base64://"+base64.StdEncoding.EncodeToString(caData)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mustCABytes(flags); err != nil || !reflect.DeepEqual(got, caData) {
+		t.Fatalf("base64 --ca = %q, err=%v", got, err)
+	}
+	if err := flags.Set("ca", filepath.Join(t.TempDir(), "missing.crt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustCABytes(flags); err == nil {
+		t.Fatal("expected missing CA file error")
+	}
+	if err := flags.Set("ca", "base64://not-valid!"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustCABytes(flags); err == nil {
+		t.Fatal("expected malformed base64 CA error")
+	}
+}
+
+func TestUDPPortFlagEmptyZeroFixedAndInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantPort    int
+		wantFixed   bool
+		wantEnabled bool
+		wantErr     bool
+	}{
+		{name: "unset", args: nil, wantPort: 0, wantFixed: false, wantEnabled: false},
+		{name: "empty disables", args: []string{"--udp-port="}, wantPort: 0, wantFixed: false, wantEnabled: false},
+		{name: "udp with empty udp-port", args: []string{"--udp", "--udp-port="}, wantPort: 0, wantFixed: false, wantEnabled: true},
+		{name: "zero enables random shared", args: []string{"--udp-port=0"}, wantPort: 0, wantFixed: true, wantEnabled: true},
+		{name: "fixed port", args: []string{"--udp-port", "12345"}, wantPort: 12345, wantFixed: true, wantEnabled: true},
+		{name: "negative rejected", args: []string{"--udp-port=-1"}, wantErr: true},
+		{name: "too large rejected", args: []string{"--udp-port=70000"}, wantErr: true},
+		{name: "non-numeric rejected", args: []string{"--udp-port=abc"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := pflag.NewFlagSet("udp-port", pflag.ContinueOnError)
+			fs.Bool("udp", false, "")
+			addUDPPortFlag(fs)
+			err := fs.Parse(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Parse(%v) succeeded unexpectedly", tc.args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse(%v): %v", tc.args, err)
+			}
+			port, fixed := mustUDPPort(fs)
+			enabled := mustBool(fs, "udp") || fixed
+			if port != tc.wantPort || fixed != tc.wantFixed || enabled != tc.wantEnabled {
+				t.Fatalf("got port=%d fixed=%v enabled=%v, want %d %v %v",
+					port, fixed, enabled, tc.wantPort, tc.wantFixed, tc.wantEnabled)
+			}
+		})
 	}
 }

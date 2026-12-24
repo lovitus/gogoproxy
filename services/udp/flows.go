@@ -16,16 +16,24 @@ const (
 	flowIdleTimeout    = 2 * time.Minute
 )
 
+var udpPacketBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
+
 // Flow owns a connected datagram peer (native UDP or a framed stream).
 // Reply delivers a complete datagram to this flow's original source.
 type Flow struct {
-	Peer     net.Conn
-	Reply    func([]byte) error
-	Upload   *utils.ByteRateLimiter
-	Download *utils.ByteRateLimiter
-	Total    *utils.ByteRateLimiter
-	AddBytes func(int64)
-	Finish   func(int64)
+	Peer        net.Conn
+	Reply       func([]byte) error
+	Upload      *utils.ByteRateLimiter
+	Download    *utils.ByteRateLimiter
+	Total       *utils.ByteRateLimiter
+	AddBytes    func(int64)
+	Finish      func(int64)
+	IdleTimeout time.Duration
 }
 
 // ServeFlows dispatches packets in arrival order per source. A blocked dial,
@@ -103,10 +111,14 @@ func (f *Flow) forward(ctx context.Context, packets <-chan []byte, slots <-chan 
 	closePeer := sync.OnceFunc(func() { _ = f.Peer.Close() })
 	stop := context.AfterFunc(ctx, closePeer)
 	defer stop()
+	idleTimeout := f.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = flowIdleTimeout
+	}
 	// While an upload is queued for bandwidth, the peer may have no request
 	// to answer. Only start the idle interval after that datagram is sent.
 	var sending sync.Mutex
-	refresh := func() { _ = f.Peer.SetReadDeadline(time.Now().Add(flowIdleTimeout)) }
+	refresh := func() { _ = f.Peer.SetReadDeadline(time.Now().Add(idleTimeout)) }
 	refresh()
 	send := func(packet []byte) bool {
 		sending.Lock()
@@ -116,7 +128,7 @@ func (f *Flow) forward(ctx context.Context, packets <-chan []byte, slots <-chan 
 		if f.Upload.WaitContext(ctx, size) != nil || f.Total.WaitContext(ctx, size) != nil {
 			return false
 		}
-		_ = f.Peer.SetWriteDeadline(time.Now().Add(flowIdleTimeout))
+		_ = f.Peer.SetWriteDeadline(time.Now().Add(idleTimeout))
 		if n, err := f.Peer.Write(packet); err != nil || n != size {
 			return false
 		}
@@ -130,7 +142,9 @@ func (f *Flow) forward(ctx context.Context, packets <-chan []byte, slots <-chan 
 			cancel()
 			down <- delivered
 		}()
-		buf := make([]byte, 65535)
+		bufPtr := udpPacketBufPool.Get().(*[]byte)
+		defer udpPacketBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for {
 			n, err := f.Peer.Read(buf)
 			if err != nil || f.Download.WaitContext(ctx, n) != nil || f.Total.WaitContext(ctx, n) != nil {

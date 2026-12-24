@@ -40,6 +40,7 @@ type Config struct {
 	KeyFile          string
 	CertBytes        []byte
 	KeyBytes         []byte
+	CABytes          []byte
 	EncryptKey       string
 	ParentEncryptKey string
 	Compress         bool
@@ -580,6 +581,7 @@ func (s *Service) dialParent(ctx context.Context, addr string) (net.Conn, error)
 		KeyFile:     s.cfg.KeyFile,
 		CertBytes:   s.cfg.CertBytes,
 		KeyBytes:    s.cfg.KeyBytes,
+		CABytes:     s.cfg.CABytes,
 		EncryptKey:  s.parentEncryptKey(),
 		Compress:    s.cfg.Compress,
 		KCPKey:      s.cfg.KCPKey,

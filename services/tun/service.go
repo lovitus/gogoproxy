@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,8 +39,11 @@ type Config struct {
 }
 
 type Service struct {
-	cfg     Config
-	options singtun.Options
+	cfg       Config
+	options   singtun.Options
+	proxyAddr string
+	proxyUser string
+	proxyPass string
 
 	mu      sync.Mutex
 	stopped bool
@@ -77,18 +82,59 @@ func New(cfg Config) (*Service, error) {
 	default:
 		return nil, fmt.Errorf("unsupported TUN stack %q", cfg.Stack)
 	}
-	if cfg.Socks5Proxy != "" {
-		host, port, err := net.SplitHostPort(cfg.Socks5Proxy)
-		n, portErr := strconv.ParseUint(port, 10, 16)
-		if err != nil || host == "" || portErr != nil || n == 0 {
-			return nil, fmt.Errorf("TUN SOCKS5 upstream requires host:port")
-		}
+	proxyAddr, proxyUser, proxyPass, err := parseSocks5Proxy(cfg.Socks5Proxy)
+	if err != nil {
+		return nil, err
 	}
 	opts, err := optionsForConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Service{cfg: cfg, options: opts}, nil
+	return &Service{
+		cfg:       cfg,
+		options:   opts,
+		proxyAddr: proxyAddr,
+		proxyUser: proxyUser,
+		proxyPass: proxyPass,
+	}, nil
+}
+
+func parseSocks5Proxy(raw string) (addr, user, pass string, err error) {
+	if raw == "" {
+		return "", "", "", nil
+	}
+	target := raw
+	if strings.Contains(raw, "://") || strings.Contains(raw, "@") {
+		parseInput := raw
+		if !strings.Contains(raw, "://") {
+			parseInput = "socks5://" + raw
+		}
+		u, parseErr := url.Parse(parseInput)
+		if parseErr != nil {
+			return "", "", "", fmt.Errorf("invalid TUN SOCKS5 upstream %q: %w", raw, parseErr)
+		}
+		if u.Scheme != "socks5" && u.Scheme != "socks" {
+			return "", "", "", fmt.Errorf("unsupported TUN SOCKS5 upstream scheme %q", u.Scheme)
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", "", "", fmt.Errorf("TUN SOCKS5 upstream must not include path, query, or fragment")
+		}
+		if u.User != nil {
+			var hasPass bool
+			user = u.User.Username()
+			pass, hasPass = u.User.Password()
+			if !hasPass || len(user) == 0 || len(user) > 255 || len(pass) == 0 || len(pass) > 255 {
+				return "", "", "", fmt.Errorf("TUN SOCKS5 credentials must each contain 1 to 255 bytes")
+			}
+		}
+		target = u.Host
+	}
+	host, port, splitErr := net.SplitHostPort(target)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if splitErr != nil || host == "" || portErr != nil || n == 0 {
+		return "", "", "", fmt.Errorf("TUN SOCKS5 upstream requires [socks5://][user:pass@]host:port")
+	}
+	return net.JoinHostPort(host, port), user, pass, nil
 }
 
 func optionsForConfig(cfg Config) (singtun.Options, error) {
@@ -152,11 +198,17 @@ func (s *Service) Start(parent context.Context) (err error) {
 		dnsDialer := *dialer
 		dialer.Resolver = &net.Resolver{PreferGo: true, Dial: dnsDialer.DialContext}
 	}
-	h := &tunHandler{cfg: s.cfg, dialer: dialer}
+	h := &tunHandler{
+		cfg:       s.cfg,
+		proxyAddr: s.proxyAddr,
+		proxyUser: s.proxyUser,
+		proxyPass: s.proxyPass,
+		dialer:    dialer,
+	}
 	s.stack, err = singtun.NewStack(s.cfg.Stack, singtun.StackOptions{
 		Context: ctx, Tun: s.device.native, TunOptions: opts, UDPTimeout: s.cfg.UDPTimeout,
 		UDPFiltering: singtun.NATFilteringAddressAndPortDependent,
-		Handler: h, Logger: opts.Logger, InterfaceFinder: opts.InterfaceFinder,
+		Handler:      h, Logger: opts.Logger, InterfaceFinder: opts.InterfaceFinder,
 	})
 	if err != nil {
 		return fmt.Errorf("create TUN stack: %w", err)
@@ -201,8 +253,11 @@ func (s *Service) Stop() {
 }
 
 type tunHandler struct {
-	cfg    Config
-	dialer *net.Dialer
+	cfg       Config
+	proxyAddr string
+	proxyUser string
+	proxyPass string
+	dialer    *net.Dialer
 }
 
 func (h *tunHandler) JudgeFlow(_ uint8, _, dst netip.AddrPort, _ []byte) singtun.FlowVerdict {
@@ -217,19 +272,19 @@ func (h *tunHandler) JudgeFlow(_ uint8, _, dst netip.AddrPort, _ []byte) singtun
 func (*tunHandler) NewDNSPacket([]byte, M.Socksaddr, M.Socksaddr, N.PacketWriter) {}
 
 func (h *tunHandler) dialTCP(ctx context.Context, dest M.Socksaddr) (net.Conn, error) {
-	if h.cfg.Socks5Proxy == "" {
+	if h.proxyAddr == "" {
 		return h.dialer.DialContext(ctx, "tcp", dest.String())
 	}
 	addr := socks.ParseAddr(dest.String())
 	if addr == nil {
 		return nil, fmt.Errorf("invalid TUN SOCKS5 destination %q", dest)
 	}
-	conn, err := h.dialer.DialContext(ctx, "tcp", h.cfg.Socks5Proxy)
+	conn, err := h.dialer.DialContext(ctx, "tcp", h.proxyAddr)
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	_, err = wire.Connect(conn, addr[:len(addr)-2], dest.Port, "", "")
+	_, err = wire.Connect(conn, addr[:len(addr)-2], dest.Port, h.proxyUser, h.proxyPass)
 	if !stop() || ctx.Err() != nil {
 		err = ctx.Err()
 	}
@@ -263,9 +318,9 @@ func (h *tunHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _, dest
 func (h *tunHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source, _ M.Socksaddr, onClose N.CloseHandlerFunc) {
 	var upstream N.PacketConn
 	var err error
-	if h.cfg.Socks5Proxy != "" {
+	if h.proxyAddr != "" {
 		var a *socksudp.Association
-		a, err = socksudp.DialAssociationWithDialer(ctx, h.cfg.Socks5Proxy, h.dialer.Timeout, h.dialer)
+		a, err = socksudp.DialAssociationAuthWithDialer(ctx, h.proxyAddr, h.proxyUser, h.proxyPass, h.dialer.Timeout, h.dialer)
 		if err == nil {
 			upstream = associationPackets{a}
 		}

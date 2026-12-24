@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -54,14 +55,24 @@ async def exercise(binary, work):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", phrase, "-C", "fixture", "-f", work / name],
                        check=True, capture_output=True, timeout=8)
     requests, reports = asyncio.Queue(), asyncio.Queue()
+    perf_size = 8 * 1024 * 1024
+    perf_block = secrets.token_bytes(1024 * 1024)
+    perf_mode = False
 
     async def origin(reader, writer):
         try:
-            async with asyncio.timeout(10):
-                data = await reader.read()
-                requests.put_nowait(data)
-                writer.write(hashlib.sha256(data).digest())
-                await writer.drain()
+            async with asyncio.timeout(25):
+                if perf_mode:
+                    hasher = hashlib.sha256()
+                    while chunk := await reader.read(65536):
+                        hasher.update(chunk)
+                    writer.write(hasher.digest())
+                    await writer.drain()
+                else:
+                    data = await reader.read()
+                    requests.put_nowait(data)
+                    writer.write(hashlib.sha256(data).digest())
+                    await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -107,9 +118,10 @@ async def exercise(binary, work):
                     "-S", work / "client", "-s" if service == "http" else "--ssh-keysalt", passphrase,
                     "--always", "--traffic-url",
                     f"http://{loopback}:{api.sockets[0].getsockname()[1]}/traffic"]
-            async with process(args, work) as proxy, asyncio.timeout(12):
+            async with process(args, work) as proxy, asyncio.timeout(30):
                 match = await log_match(proxy, rb"proxy listening on 127\.0\.0\.1:(\d+)", "proxy-start")
-                reader, writer = await asyncio.open_connection(loopback, int(match[1]))
+                proxy_port = int(match[1])
+                reader, writer = await asyncio.open_connection(loopback, proxy_port)
                 try:
                     if service == "http":
                         writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
@@ -145,6 +157,64 @@ async def exercise(binary, work):
                 finally:
                     writer.close()
                     await writer.wait_closed()
+                if trusted:
+                    perf_mode = True
+                    try:
+                        pr, pw = await asyncio.open_connection(loopback, proxy_port)
+                        try:
+                            if service == "http":
+                                pw.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                                await pw.drain()
+                                resp = await pr.readuntil(b"\r\n\r\n")
+                                if resp.split(b" ", 2)[1] != b"200":
+                                    raise Failure("perf-connect-status")
+                            else:
+                                pw.write(b"\x05\x01\x00")
+                                await pw.drain()
+                                if await pr.readexactly(2) != b"\x05\x00":
+                                    raise Failure("perf-socks-greeting")
+                                pw.write(b"\x05\x01\x00\x01" + socket.inet_aton(loopback) + struct.pack("!H", port))
+                                await pw.drain()
+                                if (await pr.readexactly(10))[:4] != b"\x05\x00\x00\x01":
+                                    raise Failure("perf-socks-connect")
+                            hasher = hashlib.sha256()
+                            view = memoryview(perf_block)
+                            sent = 0
+                            t0 = time.perf_counter()
+                            while sent < perf_size:
+                                off = sent % len(perf_block)
+                                step = min(65536, len(perf_block) - off, perf_size - sent)
+                                chunk = view[off : off + step]
+                                hasher.update(chunk)
+                                pw.write(chunk)
+                                await pw.drain()
+                                sent += step
+                            pw.write_eof()
+                            if await pr.read() != hasher.digest():
+                                raise Failure("perf-sha256-mismatch")
+                            elapsed = max(time.perf_counter() - t0, 1e-6)
+                        finally:
+                            pw.close()
+                            await pw.wait_closed()
+                        perf_report = await asyncio.wait_for(reports.get(), 8)
+                        perf_peer = await log_match(
+                            sshd,
+                            rb"Accepted publickey for \S+ from 127\.0\.0\.1 port (\d+)",
+                            "openssh-perf-authenticated-peer",
+                        )
+                        expected_bytes = str(perf_size + hashlib.sha256().digest_size)
+                        if (
+                            perf_report.get("bytes") != [expected_bytes]
+                            or perf_report.get("out_local_addr") != [f"{loopback}:{int(perf_peer[1])}"]
+                        ):
+                            raise Failure("perf-traffic-endpoints-or-bytes")
+                        mbps = (perf_size / (1024.0 * 1024.0)) / elapsed
+                        print(
+                            f"stage=ssh.{service}-throughput.L result=INFO criterion=l-{mbps:.2f}mbps-8mib-{elapsed:.2f}s",
+                            flush=True,
+                        )
+                    finally:
+                        perf_mode = False
             if not trusted and (not requests.empty() or not reports.empty()):
                 raise Failure("untrusted-host-reached-origin")
             criterion = "trusted-eof-and-accounting" if trusted else "changed-host-key-rejected"

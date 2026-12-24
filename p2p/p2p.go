@@ -12,7 +12,6 @@ package p2p
 
 import (
 	"context"
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -25,10 +24,10 @@ import (
 	"time"
 
 	"goproxy/internal/stunaddr"
+	"goproxy/transport"
 
 	"github.com/pion/stun/v4"
 	kcp "github.com/xtaci/kcp-go/v5"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 const defaultSTUN = "stun.l.google.com:19302"
@@ -338,17 +337,30 @@ func (p *Puncher) Punch(peerAddr string, timeout time.Duration) (*Conn, error) {
 }
 
 func (p *Puncher) PunchKCP(peerAddr, key string, conv uint32, timeout time.Duration) (net.Conn, error) {
+	cfg := transport.DefaultKCPConfig(key)
+	cfg.Mode = "fast2"
+	return p.PunchKCPConfig(peerAddr, cfg, conv, timeout)
+}
+
+func (p *Puncher) PunchKCPConfig(peerAddr string, cfg transport.KCPConfig, conv uint32, timeout time.Duration) (net.Conn, error) {
 	if timeout == 0 {
 		timeout = 10 * time.Second
+	}
+	transport.ApplyKCPMode(&cfg)
+	if err := transport.ValidateKCPConfig(cfg); err != nil {
+		return nil, err
+	}
+	if _, err := transport.NewKCPBlockWithSalt(cfg.Crypt, []byte(cfg.Key), []byte(kcpKeySalt)); err != nil {
+		return nil, err
 	}
 	conn, err := p.Punch(peerAddr, timeout)
 	if err != nil {
 		return nil, err
 	}
 	if conv == 0 {
-		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), key)
+		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), cfg.Key)
 	}
-	session, err := newKCPSession(conn, key, conv)
+	session, err := newKCPSessionWithConfig(conn, cfg, conv)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -428,26 +440,39 @@ func NewKCPConn(conn *Conn, key string, conv uint32) (net.Conn, error) {
 }
 
 func newKCPSession(conn *Conn, key string, conv uint32) (*kcp.UDPSession, error) {
+	cfg := transport.DefaultKCPConfig(key)
+	cfg.Mode = "fast2"
+	return newKCPSessionWithConfig(conn, cfg, conv)
+}
+
+func newKCPSessionWithConfig(conn *Conn, cfg transport.KCPConfig, conv uint32) (*kcp.UDPSession, error) {
 	if conn == nil || conn.UDPConn == nil || conn.remote == nil {
 		return nil, fmt.Errorf("nil p2p connection")
 	}
-	if conv == 0 {
-		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), key)
+	transport.ApplyKCPMode(&cfg)
+	if err := transport.ValidateKCPConfig(cfg); err != nil {
+		return nil, err
 	}
-	pass := pbkdf2.Key([]byte(key), []byte(kcpKeySalt), 4096, 32, sha1.New)
-	block, err := kcp.NewAESBlockCrypt(pass)
+	if conv == 0 {
+		conv = ConversationID(conn.LocalAddr().String(), conn.RemoteAddr().String(), cfg.Key)
+	}
+	block, err := transport.NewKCPBlockWithSalt(cfg.Crypt, []byte(cfg.Key), []byte(kcpKeySalt))
 	if err != nil {
 		return nil, err
 	}
-	sess, err := kcp.NewConn4(conv, conn.remote, block, 10, 3, false, filteredPacketConn{conn})
+	sess, err := kcp.NewConn4(conv, conn.remote, block, cfg.DataShard, cfg.ParityShard, false, filteredPacketConn{conn})
 	if err != nil {
 		return nil, err
 	}
 	sess.SetStreamMode(true)
 	sess.SetWriteDelay(false)
-	sess.SetNoDelay(1, 20, 2, 1)
-	sess.SetWindowSize(1024, 1024)
-	sess.SetMtu(1350)
+	sess.SetNoDelay(cfg.NoDelay, cfg.Interval, cfg.Resend, cfg.NoCongestion)
+	sess.SetWindowSize(cfg.SndWnd, cfg.RcvWnd)
+	if !sess.SetMtu(cfg.MTU) {
+		_ = sess.Close()
+		return nil, fmt.Errorf("apply kcp mtu %d", cfg.MTU)
+	}
+	sess.SetACKNoDelay(cfg.AckNodelay)
 	return sess, nil
 }
 

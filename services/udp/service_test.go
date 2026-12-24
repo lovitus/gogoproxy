@@ -161,3 +161,70 @@ func TestWildcardUDPTracksDestinationAndDeliveredTraffic(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPMultipleParentsRoundRobinAndGCInterval(t *testing.T) {
+	if _, err := New(Config{ParentAddrs: []string{"127.0.0.1:9"}, GCInterval: -time.Second}); err == nil {
+		t.Fatal("expected negative GCInterval to fail")
+	}
+
+	echo := func(tag string) *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		go func() {
+			buf := make([]byte, 256)
+			for {
+				n, peer, err := c.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				_, _ = c.WriteToUDP([]byte(tag+":"+string(buf[:n])), peer)
+			}
+		}()
+		return c
+	}
+	p1 := echo("p1")
+	p2 := echo("p2")
+
+	svc, err := New(Config{
+		LocalAddrs:  []string{"127.0.0.1:0"},
+		ParentAddrs: []string{p1.LocalAddr().String(), p2.LocalAddr().String()},
+		GCInterval:  5 * time.Second,
+		Timeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+	// Allow the background multi-parent health probe goroutine to execute.
+	time.Sleep(150 * time.Millisecond)
+	entry := svc.listeners[0].LocalAddr().(*net.UDPAddr)
+
+	seen := map[string]bool{}
+	for _, msg := range []string{"one", "two"} {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.WriteToUDP([]byte(msg), entry); err != nil {
+			_ = c.Close()
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64)
+		n, _, err := c.ReadFromUDP(buf)
+		_ = c.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[string(buf[:n])] = true
+	}
+	if !seen["p1:one"] || !seen["p2:two"] {
+		t.Fatalf("expected round-robin across both parents, got replies %v", seen)
+	}
+}

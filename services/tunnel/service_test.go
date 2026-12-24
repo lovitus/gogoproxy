@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/xtaci/smux"
 	"goproxy/services/tunnel2"
 )
 
@@ -592,6 +593,190 @@ func TestP2PUDPRouteThroughMultiplexBridge(t *testing.T) {
 	t.Fatal("timed out waiting for UDP response through P2P tunnel")
 }
 
+func TestUDPRouteThroughMultiplexBridgeCompressed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	targetAddr := startUDPEcho(t, ctx)
+	bridgeAddr := freeTCPUDPAddr(t)
+	bridge, err := NewBridge(BridgeConfig{
+		ListenAddr: bridgeAddr,
+		LocalType:  "tcp",
+		Timeout:    2 * time.Second,
+		ClientKeys: []string{"test-key"},
+	})
+	if err != nil {
+		t.Fatalf("new bridge: %v", err)
+	}
+	if err := bridge.Start(ctx); err != nil {
+		t.Fatalf("start bridge: %v", err)
+	}
+	defer bridge.Stop()
+
+	client, err := NewClient(ClientConfig{
+		BridgeAddr: bridgeAddr,
+		ParentType: "tcp",
+		Key:        "test-key",
+		Timeout:    2 * time.Second,
+		Compress:   true,
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	defer client.Stop()
+
+	exposedAddr := freeUDPAddr(t)
+	server, err := NewServer(ServerConfig{
+		BridgeAddr: bridgeAddr,
+		ParentType: "tcp",
+		Key:        "test-key",
+		Rules:      []string{"udp://" + exposedAddr + "@" + targetAddr},
+		Timeout:    2 * time.Second,
+		Compress:   true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer server.Stop()
+
+	conn, err := net.Dial("udp", exposedAddr)
+	if err != nil {
+		t.Fatalf("dial exposed compressed UDP: %v", err)
+	}
+	defer conn.Close()
+
+	firstPayload := "hello-compressed-" + strings.Repeat("a", 512)
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(4 * time.Second)
+	gotFirst := false
+	for time.Now().Before(deadline) {
+		_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+		if _, err := conn.Write([]byte(firstPayload)); err != nil {
+			t.Fatalf("write exposed compressed UDP: %v", err)
+		}
+		n, err := conn.Read(buf)
+		if err == nil && string(buf[:n]) == "echo:"+firstPayload {
+			gotFirst = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !gotFirst {
+		t.Fatal("timed out waiting for first compressed UDP response through mux tunnel")
+	}
+
+	// Verify subsequent datagrams on the same compressed flow reuse the Snappy stream cleanly.
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("second-packet")); err != nil {
+		t.Fatalf("write second compressed UDP packet: %v", err)
+	}
+	n, err := conn.Read(buf)
+	if err != nil || string(buf[:n]) != "echo:second-packet" {
+		t.Fatalf("second compressed UDP reply = (%q, %v), want echo:second-packet", buf[:n], err)
+	}
+}
+
+func TestP2PUDPRouteThroughMultiplexBridgeCompressed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	targetAddr := startUDPEcho(t, ctx)
+	bridgeAddr := freeTCPUDPAddr(t)
+	bridge, err := NewBridge(BridgeConfig{
+		ListenAddr: bridgeAddr,
+		LocalType:  "tcp",
+		Timeout:    2 * time.Second,
+		ClientKeys: []string{"test-key"},
+		P2P:        true,
+		KCPKey:     "p2p-test-key",
+	})
+	if err != nil {
+		t.Fatalf("new bridge: %v", err)
+	}
+	if err := bridge.Start(ctx); err != nil {
+		t.Fatalf("start bridge: %v", err)
+	}
+	defer bridge.Stop()
+
+	client, err := NewClient(ClientConfig{
+		BridgeAddr: bridgeAddr,
+		ParentType: "tcp",
+		Key:        "test-key",
+		Timeout:    2 * time.Second,
+		P2P:        true,
+		Compress:   true,
+		KCPKey:     "p2p-test-key",
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	defer client.Stop()
+
+	exposedAddr := freeUDPAddr(t)
+	server, err := NewServer(ServerConfig{
+		BridgeAddr: bridgeAddr,
+		ParentType: "tcp",
+		Key:        "test-key",
+		Rules:      []string{"pudp://" + exposedAddr + "@" + targetAddr},
+		Timeout:    2 * time.Second,
+		P2P:        true,
+		P2POnly:    true,
+		Compress:   true,
+		KCPKey:     "p2p-test-key",
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	defer server.Stop()
+
+	conn, err := net.Dial("udp", exposedAddr)
+	if err != nil {
+		t.Fatalf("dial exposed compressed P2P UDP: %v", err)
+	}
+	defer conn.Close()
+
+	firstPayload := "p2p-compressed-" + strings.Repeat("z", 512)
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(5 * time.Second)
+	gotFirst := false
+	for time.Now().Before(deadline) {
+		_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := conn.Write([]byte(firstPayload)); err != nil {
+			t.Fatalf("write exposed compressed P2P UDP: %v", err)
+		}
+		n, err := conn.Read(buf)
+		if err == nil && string(buf[:n]) == "echo:"+firstPayload {
+			gotFirst = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !gotFirst {
+		t.Fatal("timed out waiting for first compressed UDP response through P2P tunnel")
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("p2p-second")); err != nil {
+		t.Fatalf("write second compressed P2P UDP packet: %v", err)
+	}
+	n, err := conn.Read(buf)
+	if err != nil || string(buf[:n]) != "echo:p2p-second" {
+		t.Fatalf("second compressed P2P UDP reply = (%q, %v), want echo:p2p-second", buf[:n], err)
+	}
+}
+
 func TestP2PFallsBackWhenClientDisabled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -768,4 +953,98 @@ func freeUDPAddr(t *testing.T) string {
 	addr := pc.LocalAddr().String()
 	_ = pc.Close()
 	return addr
+}
+
+func TestServerPlainTCPRegistrationSeparatesInitialSmuxSYN(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	bridgeErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			bridgeErr <- err
+			return
+		}
+		defer conn.Close()
+		// Delay briefly before reading so back-to-back client writes would
+		// coalesce in the loopback buffer, then read registration through a
+		// discarded bufio.Reader matching official v15.2 bridge -t tcp.
+		time.Sleep(15 * time.Millisecond)
+		br := bufio.NewReader(conn)
+		reg, err := readRegistration(br)
+		if err != nil {
+			bridgeErr <- err
+			return
+		}
+		if reg.role != serverRole || reg.key != "test-key" {
+			bridgeErr <- errors.New("unexpected registration")
+			return
+		}
+		if br.Buffered() != 0 {
+			bridgeErr <- errors.New("registration reader swallowed trailing smux bytes")
+			return
+		}
+		sess, err := smux.Server(conn, smux.DefaultConfig())
+		if err != nil {
+			bridgeErr <- err
+			return
+		}
+		defer sess.Close()
+		stream, err := sess.AcceptStream()
+		if err != nil {
+			bridgeErr <- err
+			return
+		}
+		defer stream.Close()
+		h, err := readStreamHeader(stream)
+		if err != nil {
+			bridgeErr <- err
+			return
+		}
+		if h.protocol != "tcp" || h.target != "127.0.0.1:9999" {
+			bridgeErr <- errors.New("unexpected stream header")
+			return
+		}
+		_, err = stream.Write([]byte("ok"))
+		bridgeErr <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	exposedAddr := freeTCPAddr(t)
+	server, err := NewServer(ServerConfig{
+		BridgeAddr: ln.Addr().String(),
+		ParentType: "tcp",
+		Key:        "test-key",
+		Rules:      []string{"tcp://" + exposedAddr + "@127.0.0.1:9999"},
+		Timeout:    2 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+
+	probe, err := net.DialTimeout("tcp", exposedAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	_ = probe.SetDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(probe, buf); err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	if string(buf) != "ok" {
+		t.Fatalf("got %q, want %q", buf, "ok")
+	}
+	if err := <-bridgeErr; err != nil {
+		t.Fatalf("bridge error: %v", err)
+	}
 }

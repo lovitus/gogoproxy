@@ -43,6 +43,10 @@ func init() {
 	updateCmd.Flags().String("version", "latest", "release version tag (e.g. v13.0.0)")
 	updateCmd.Flags().String("sha256", "", "expected SHA-256 of the downloaded file")
 	updateCmd.Flags().BoolP("force", "f", false, "reinstall even when the current version matches")
+	updateCmd.Flags().StringP("log", "", "", "log file path")
+	updateCmd.Flags().BoolP("debug", "", false, "debug logging")
+	updateCmd.Flags().BoolP("warn", "", false, "only log warnings and errors")
+	updateCmd.Flags().BoolP("nolog", "", false, "disable logging output")
 }
 
 var updateCmd = &cobra.Command{
@@ -50,6 +54,7 @@ var updateCmd = &cobra.Command{
 	Short: "Update proxy binary to the latest release",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		setupLogging(cmd.Flags())
 		rawURL, _ := cmd.Flags().GetString("url")
 		version, _ := cmd.Flags().GetString("version")
 		force, _ := cmd.Flags().GetBool("force")

@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -15,13 +16,19 @@ type upstreamConn struct {
 // already tunneled through an HTTP parent is an ordinary upstreamConn.
 type httpForwardProxyConn struct {
 	upstreamConn
-	authorization string
+	authorization    string
+	disableProxyHost bool
 }
 
 func WithHTTPForwardProxy(conn net.Conn, upstream, authorization string) net.Conn {
+	return WithHTTPForwardProxyOptions(conn, upstream, authorization, false)
+}
+
+func WithHTTPForwardProxyOptions(conn net.Conn, upstream, authorization string, disableProxyHost bool) net.Conn {
 	return &httpForwardProxyConn{
-		upstreamConn:  upstreamConn{Conn: conn, upstream: upstreamIdentity(upstream)},
-		authorization: authorization,
+		upstreamConn:     upstreamConn{Conn: conn, upstream: upstreamIdentity(upstream)},
+		authorization:    authorization,
+		disableProxyHost: disableProxyHost,
 	}
 }
 
@@ -66,3 +73,10 @@ func ConnUpstream(conn net.Conn) string {
 func (c *upstreamConn) selectedUpstream() string { return c.upstream }
 
 func (c *upstreamConn) CloseWrite() error { return CloseWrite(c.Conn) }
+
+func (c *upstreamConn) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(c.Conn, r)
+}

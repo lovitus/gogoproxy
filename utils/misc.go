@@ -20,15 +20,22 @@ import (
 var logger = log.New(os.Stderr, "", log.LstdFlags)
 var logging struct {
 	sync.RWMutex
-	file               *os.File
-	debug, warn, nolog bool
+	file                      *os.File
+	trace, debug, warn, nolog bool
 }
 
 func SetupLogging(logFile string, debug, warn bool) {
-	SetupLoggingNoLog(logFile, debug, warn, false)
+	SetupLoggingFull(logFile, false, debug, warn, false)
 }
 
 func SetupLoggingNoLog(logFile string, debug, warn, nolog bool) {
+	SetupLoggingFull(logFile, false, debug, warn, nolog)
+}
+
+func SetupLoggingFull(logFile string, trace, debug, warn, nolog bool) {
+	if trace {
+		debug = true
+	}
 	logging.Lock()
 	defer logging.Unlock()
 	previous := logging.file
@@ -57,17 +64,30 @@ func SetupLoggingNoLog(logFile string, debug, warn, nolog bool) {
 	}
 	logger.SetOutput(out)
 	logger.SetFlags(flags)
-	logging.debug, logging.warn, logging.nolog = debug, warn, nolog
+	logging.trace, logging.debug, logging.warn, logging.nolog = trace, debug, warn, nolog
 	if previous != nil {
 		_ = previous.Close()
 	}
 }
 
+// DetachDaemonStderr switches logger output away from os.Stderr once a daemon
+// child has acknowledged startup so it never writes to a closed parent pipe.
+func DetachDaemonStderr() {
+	logging.Lock()
+	defer logging.Unlock()
+	if logging.nolog || logging.file == nil {
+		logger.SetOutput(io.Discard)
+		return
+	}
+	logger.SetOutput(logging.file)
+}
+
 func writeLog(level, format string, args ...any) {
 	logging.RLock()
 	defer logging.RUnlock()
-	if logging.nolog || logging.warn && (level == "INFO" || level == "DEBUG") ||
-		level == "DEBUG" && !logging.debug {
+	if logging.nolog || logging.warn && (level == "INFO" || level == "DEBUG" || level == "TRACE") ||
+		level == "DEBUG" && !logging.debug ||
+		level == "TRACE" && !logging.trace {
 		return
 	}
 	message := "[" + level + "] " + fmt.Sprintf(format, args...)
@@ -81,6 +101,7 @@ func writeLog(level, format string, args ...any) {
 func Info(format string, args ...any)  { writeLog("INFO", format, args...) }
 func Warn(format string, args ...any)  { writeLog("WARN", format, args...) }
 func Debug(format string, args ...any) { writeLog("DEBUG", format, args...) }
+func Trace(format string, args ...any) { writeLog("TRACE", format, args...) }
 
 func Fatal(format string, args ...any) {
 	writeLog("FATAL", format, args...)
@@ -227,13 +248,34 @@ func copyWithRateLimiter(dst io.Writer, src io.Reader, rateLimit int64, totalLim
 	return copyWithRateLimiterProgress(context.Background(), dst, src, rateLimit, totalLimiter, nil)
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	if _, ok := src.(io.WriterTo); ok {
+		return io.Copy(dst, src)
+	}
+	if _, ok := dst.(io.ReaderFrom); ok {
+		return io.Copy(dst, src)
+	}
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
 func copyWithRateLimiterProgress(ctx context.Context, dst io.Writer, src io.Reader, rateLimit int64, totalLimiter *ByteRateLimiter, onBytes func(int64)) (int64, error) {
 	if rateLimit <= 0 && totalLimiter == nil && onBytes == nil {
-		return io.Copy(dst, src)
+		return copyPooled(dst, src)
 	}
 	w := newTransferWriter(dst, rateLimit, totalLimiter, onBytes)
 	w.ctx = ctx
-	return io.Copy(w, src)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(w, src, *bufPtr)
 }
 
 type transferWriter struct {

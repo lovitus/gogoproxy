@@ -17,9 +17,10 @@ func init() {
 	f.Uint32P("mtu", "", 9000, "TUN MTU")
 	f.BoolP("auto-route", "A", false, "auto-install OS routing rules (requires root)")
 	f.StringP("stack", "", "", "TCP/IP stack: gvisor|mixed|system (default: auto)")
-	f.StringP("socks5", "P", "", "upstream SOCKS5 proxy host:port (empty = direct)")
+	f.StringP("socks5", "P", "", "upstream SOCKS5 proxy [socks5://][user:pass@]host:port (empty = direct)")
 	f.DurationP("udp-timeout", "", 60*time.Second, "UDP session idle timeout")
 	f.BoolP("daemon", "D", false, "run as daemon")
+	f.BoolP("forever", "f", false, "auto-restart")
 	f.StringP("log-file", "L", "", "log file path")
 	f.StringP("log", "", "", "log file path (alias for --log-file)")
 	f.BoolP("debug", "", false, "debug logging")
@@ -42,6 +43,9 @@ Example (forward all traffic through a local SOCKS5 proxy):
 		setupLogging(f)
 		if mustBool(f, "daemon") {
 			utils.Daemonize()
+		}
+		if mustBool(f, "forever") {
+			utils.Forever(logPath(f))
 		}
 
 		cfg := svctun.Config{

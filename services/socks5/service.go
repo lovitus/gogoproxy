@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,7 @@ type Config struct {
 	KeyFile           string
 	CertBytes         []byte
 	KeyBytes          []byte
+	CABytes           []byte
 	ParentAddrs       []string
 	ParentType        string
 	ParentTLSSingle   bool
@@ -64,6 +66,8 @@ type Config struct {
 	SSHPass           string
 	SSHKey            string
 	SSHKeyPassphrase  string
+	SSHKnownHosts     string
+	SSHHostKeySHA256  string
 	BlockedFile       string
 	DirectFile        string
 	Always            bool
@@ -95,6 +99,7 @@ type Config struct {
 	DNSAddresses      []string
 	DNSTTL            time.Duration
 	DNSInterface      string
+	HostsFile         string
 	IPAllowFile       string
 	IPDenyFile        string
 	IPLimitFile       string
@@ -113,6 +118,8 @@ type Config struct {
 	UDPPort           int
 	UDPCompat         bool
 	UDPIdle           time.Duration
+	UDPPortCache      bool
+	UDPKeyRule        string
 	LBMethod          string
 	LBTimeout         time.Duration
 	LBRetryTime       time.Duration
@@ -146,6 +153,7 @@ type Service struct {
 	byteRate            *utils.KeyedByteRateLimiter
 	control             *utils.ControlManager
 	fixedUDP            *socksudp.Relay
+	udpAssocCache       *socksudp.AssociationCache
 	connLimit           *utils.ConcurrentLimiter
 	bindSelector        *utils.BindSelector
 	loopGuard           *utils.ProxyLoopGuard
@@ -159,6 +167,12 @@ func New(cfg Config) (*Service, error) {
 	jumper, err := utils.ParseParentJumper(cfg.Jumper, cfg.ParentType, cfg.ParentAddrs...)
 	if err != nil {
 		return nil, err
+	}
+	for _, raw := range cfg.ParentAddrs {
+		addr, _ := utils.SplitUpstreamWeight(raw)
+		if ep, parseErr := utils.ParseUpstreamEndpoint(addr, "socks"); parseErr == nil && ep.IsLuminati() {
+			return nil, errors.New("SOCKS5 upstream luminati mode is unsupported; use a standard SOCKS5 upstream")
+		}
 	}
 	mode := strings.ToLower(strings.TrimSpace(cfg.Intelligent))
 	if mode != "" && mode != "intelligent" && mode != "direct" && mode != "parent" {
@@ -179,11 +193,14 @@ func New(cfg Config) (*Service, error) {
 	if cfg.UDPPort < 0 || cfg.UDPPort > 65535 {
 		return nil, fmt.Errorf("udp port out of range: %d", cfg.UDPPort)
 	}
+	if err := socksudp.ValidateUDPKeyRule(cfg.UDPKeyRule); err != nil {
+		return nil, err
+	}
 	if cfg.UDPPort > 0 {
 		cfg.UDPEnabled = true
 		cfg.UDPFixed = true
 	}
-	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
+	resolver, err := utils.NewProxyDNSResolverWithHosts(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface, cfg.HostsFile)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +222,9 @@ func New(cfg Config) (*Service, error) {
 		byteRate:     utils.NewKeyedByteRateLimiter(),
 		control:      utils.NewControlManagerProxyGzip(cfg.ControlURL, cfg.ControlSleep, cfg.AuthProxy, cfg.ControlGzip),
 		bindSelector: utils.NewBindSelector(cfg.BindListen, cfg.BindIPs, cfg.BindRefresh),
+	}
+	if cfg.UDPPortCache {
+		s.udpAssocCache = socksudp.NewAssociationCache(cfg.UDPIdle)
 	}
 	if err := s.bindSelector.Validate(); err != nil {
 		return nil, err
@@ -238,20 +258,26 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	s.localCredentialAuth = cfg.AuthURL != "" || cfg.AuthFile != "" || len(cfg.AuthPairs) > 0
-	var localAuth auth.Authenticator
+	var fileAuth *auth.FileAuth
+	var staticAuth *auth.StaticAuth
 	if cfg.AuthFile != "" {
 		fa, err := auth.NewFileAuth(cfg.AuthFile)
 		if err != nil {
 			return nil, err
 		}
-		localAuth = fa
-	} else if len(cfg.AuthPairs) > 0 {
-		staticAuth, err := auth.NewStaticAuthStrict(cfg.AuthPairs)
+		fileAuth = fa
+	}
+	if len(cfg.AuthPairs) > 0 {
+		sa, err := auth.NewStaticAuthStrict(cfg.AuthPairs)
 		if err != nil {
+			if fileAuth != nil {
+				_ = auth.Close(fileAuth)
+			}
 			return nil, fmt.Errorf("auth pair: %w", err)
 		}
-		localAuth = staticAuth
+		staticAuth = sa
 	}
+	localAuth := auth.NewLocalAuth(fileAuth, staticAuth)
 	var apiAuth auth.Authenticator
 	if cfg.AuthURL != "" {
 		apiAuth = auth.NewAPIAuthWithCacheProxy(cfg.AuthURL, 3*time.Second, cfg.AuthCache, cfg.AuthFailCache, cfg.AuthProxy)
@@ -300,7 +326,7 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	if s.cfg.UDPEnabled && s.cfg.UDPFixed {
-		relay, err := socksudp.Listen(fmt.Sprintf("0.0.0.0:%d", s.cfg.UDPPort), s.cfg.UDPCompat)
+		relay, err := listenFixedUDP(s.cfg.LocalAddrs, s.cfg.UDPPort, s.cfg.UDPCompat)
 		if err != nil {
 			return fmt.Errorf("socks5 UDP listen: %w", err)
 		}
@@ -321,6 +347,7 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 		KeyFile:    s.cfg.KeyFile,
 		CertBytes:  s.cfg.CertBytes,
 		KeyBytes:   s.cfg.KeyBytes,
+		CABytes:    s.cfg.CABytes,
 		EncryptKey: localKey,
 		Compress:   localCompress,
 		KCPKey:     s.cfg.KCPKey,
@@ -399,6 +426,9 @@ func (s *Service) stopLocked() {
 	}
 	s.kcpSessions.Close()
 	s.workers.Wait()
+	if s.udpAssocCache != nil {
+		_ = s.udpAssocCache.Close()
+	}
 	utils.FlushGlobalTraffic(s.cfg.TrafficURL, s.cfg.AuthProxy)
 	s.control.Wait()
 	s.balancer.Close()
@@ -623,14 +653,15 @@ func (s *Service) dialConnect(ctx context.Context, conn net.Conn, targetAddr str
 		decision = filter.DecisionProxy
 	} else {
 		decision = s.domFilt.Decide(targetAddr)
-		if decision == filter.DecisionUnknown && s.cfg.GeoCountry != "" {
-			if s.geoSiteList != nil && s.geoSiteList.Match(targetAddr) {
+		if decision == filter.DecisionUnknown && s.geoSiteList != nil && s.geoSiteList.Match(targetAddr) {
+			decision = filter.DecisionProxy
+		}
+		if decision == filter.DecisionUnknown && s.geoIPReader != nil && s.cfg.GeoCountry != "" {
+			geoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			cc, _ := s.geoIPReader.LookupCountryWithResolver(geoCtx, s.resolver, targetAddr)
+			cancel()
+			if strings.EqualFold(cc, s.cfg.GeoCountry) {
 				decision = filter.DecisionProxy
-			}
-			if decision == filter.DecisionUnknown && s.geoIPReader != nil {
-				if cc, _ := s.geoIPReader.LookupCountry(targetAddr); cc == s.cfg.GeoCountry {
-					decision = filter.DecisionProxy
-				}
 			}
 		}
 	}
@@ -754,8 +785,10 @@ func (s *Service) handleUDPAssoc(ctx context.Context, conn net.Conn, expectedUDP
 	clientAddr, listenerAddr := conn.RemoteAddr().String(), conn.LocalAddr().String()
 	total, releaseTotal := s.acquireTotalLimiter(user, clientAddr, listenerAddr, policy)
 	defer releaseTotal()
+	directCache := newDirectUDPCache()
+	defer directCache.Close()
 	forward := socksudp.ExchangeFunc(func(ctx context.Context, target string, payload []byte) (string, []byte, error) {
-		return s.exchangeUDPDatagram(ctx, target, payload, clientAddr, listenerAddr, policy, total)
+		return s.exchangeUDPDatagram(ctx, target, payload, clientAddr, listenerAddr, policy, total, directCache)
 	}).WithTotalRate(total)
 	id, endpoint := relay.Associate(conn, expectedUDPAddr, func(exchangeCtx context.Context, target string, payload []byte) (string, []byte, error) {
 		if !s.access.Allow(target) {
@@ -783,13 +816,13 @@ func (s *Service) handleUDPAssoc(ctx context.Context, conn net.Conn, expectedUDP
 	relay.WaitControl(ctx, conn, id, s.cfg.UDPIdle)
 }
 
-func (s *Service) exchangeUDPDatagram(ctx context.Context, target string, payload []byte, clientAddr, listenerAddr string, policy auth.Result, total *utils.ByteRateLimiter) (string, []byte, error) {
-	decision := s.udpRouteDecision(target, policy)
+func (s *Service) exchangeUDPDatagram(ctx context.Context, target string, payload []byte, clientAddr, listenerAddr string, policy auth.Result, total *utils.ByteRateLimiter, directCache *directUDPCache) (string, []byte, error) {
+	decision := s.udpRouteDecision(ctx, target, policy)
 	if decision == filter.DecisionProxy {
 		return s.exchangeUDPViaParent(ctx, target, payload, clientAddr, listenerAddr, policy, nil)
 	}
 
-	sent, resp, err := s.exchangeUDPDirect(ctx, target, payload, listenerAddr, policy)
+	sent, resp, err := s.exchangeUDPDirectCached(ctx, target, payload, listenerAddr, policy, directCache)
 	if err == nil {
 		return target, resp, nil
 	}
@@ -802,19 +835,20 @@ func (s *Service) exchangeUDPDatagram(ctx context.Context, target string, payloa
 	return s.exchangeUDPViaParent(ctx, target, payload, clientAddr, listenerAddr, policy, total)
 }
 
-func (s *Service) udpRouteDecision(target string, policy auth.Result) filter.Decision {
+func (s *Service) udpRouteDecision(ctx context.Context, target string, policy auth.Result) filter.Decision {
 	if s.cfg.Always || policy.Upstream != "" {
 		return filter.DecisionProxy
 	}
 	decision := s.domFilt.Decide(target)
-	if decision == filter.DecisionUnknown && s.cfg.GeoCountry != "" {
-		if s.geoSiteList != nil && s.geoSiteList.Match(target) {
+	if decision == filter.DecisionUnknown && s.geoSiteList != nil && s.geoSiteList.Match(target) {
+		decision = filter.DecisionProxy
+	}
+	if decision == filter.DecisionUnknown && s.geoIPReader != nil && s.cfg.GeoCountry != "" {
+		geoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		cc, _ := s.geoIPReader.LookupCountryWithResolver(geoCtx, s.resolver, target)
+		cancel()
+		if strings.EqualFold(cc, s.cfg.GeoCountry) {
 			decision = filter.DecisionProxy
-		}
-		if decision == filter.DecisionUnknown && s.geoIPReader != nil {
-			if cc, _ := s.geoIPReader.LookupCountry(target); cc == s.cfg.GeoCountry {
-				decision = filter.DecisionProxy
-			}
 		}
 	}
 	if s.balancer == nil {
@@ -826,35 +860,229 @@ func (s *Service) udpRouteDecision(target string, policy auth.Result) filter.Dec
 	return decision
 }
 
+var udpDirectBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
+
+func listenFixedUDP(localAddrs []string, port int, compat bool) (*socksudp.Relay, error) {
+	var concreteV6 string
+	allSameConcreteV6 := len(localAddrs) > 0
+	for _, addr := range localAddrs {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+		if err != nil {
+			allSameConcreteV6 = false
+			break
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Is4In6() || ip.IsUnspecified() {
+			allSameConcreteV6 = false
+			break
+		}
+		canonical := ip.String()
+		if concreteV6 == "" {
+			concreteV6 = canonical
+		} else if concreteV6 != canonical {
+			allSameConcreteV6 = false
+			break
+		}
+	}
+	if allSameConcreteV6 {
+		return socksudp.Listen(net.JoinHostPort(concreteV6, strconv.Itoa(port)), compat)
+	}
+	relay, err := socksudp.Listen(fmt.Sprintf(":%d", port), compat)
+	if err != nil {
+		relay, err = socksudp.Listen(fmt.Sprintf("0.0.0.0:%d", port), compat)
+	}
+	return relay, err
+}
+
+const maxDirectUDPPerAssoc = 8
+
+type directUDPCache struct {
+	mu     sync.Mutex
+	closed bool
+	conns  map[string][]net.Conn
+	total  int
+}
+
+func newDirectUDPCache() *directUDPCache {
+	return &directUDPCache{conns: make(map[string][]net.Conn)}
+}
+
+func (c *directUDPCache) Acquire(key string) net.Conn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	bucket := c.conns[key]
+	if len(bucket) == 0 {
+		return nil
+	}
+	conn := bucket[len(bucket)-1]
+	bucket[len(bucket)-1] = nil
+	bucket = bucket[:len(bucket)-1]
+	c.total--
+	if len(bucket) == 0 {
+		delete(c.conns, key)
+	} else {
+		c.conns[key] = bucket
+	}
+	return conn
+}
+
+func (c *directUDPCache) Release(key string, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.total >= maxDirectUDPPerAssoc {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.conns[key] = append(c.conns[key], conn)
+	c.total++
+	c.mu.Unlock()
+}
+
+func (c *directUDPCache) Close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	conns := c.conns
+	c.conns = nil
+	c.total = 0
+	c.mu.Unlock()
+	for _, bucket := range conns {
+		for _, conn := range bucket {
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}
+}
+
+func isLiteralIPTarget(target string) bool {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	_, err = netip.ParseAddr(host)
+	return err == nil
+}
+
+func (s *Service) doDirectUDPExchange(ctx context.Context, conn net.Conn, payload []byte, cacheable bool) (sent bool, reply []byte, reusable bool, err error) {
+	if cacheable {
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+			close(interrupted)
+		})
+		stopped := false
+		waitStop := func() {
+			if !stopped {
+				stopped = true
+				if !stop() {
+					<-interrupted
+				}
+			}
+		}
+		defer waitStop()
+		if err := conn.SetDeadline(time.Now().Add(s.udpTimeout())); err != nil {
+			return false, nil, false, err
+		}
+		socksudp.TrackOutbound(ctx, conn, "")
+		if err := ctx.Err(); err != nil {
+			return false, nil, false, err
+		}
+		if err := writeUDPDatagram(conn, payload); err != nil {
+			return false, nil, false, err
+		}
+		socksudp.CountUpload(ctx, len(payload))
+		bufPtr := udpDirectBufPool.Get().(*[]byte)
+		defer udpDirectBufPool.Put(bufPtr)
+		buf := *bufPtr
+		n, err := conn.Read(buf)
+		waitStop()
+		if err != nil {
+			return true, nil, false, err
+		}
+		return true, append([]byte(nil), buf[:n]...), ctx.Err() == nil, nil
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if err := conn.SetDeadline(time.Now().Add(s.udpTimeout())); err != nil {
+		return false, nil, false, err
+	}
+	socksudp.TrackOutbound(ctx, conn, "")
+	if err := ctx.Err(); err != nil {
+		return false, nil, false, err
+	}
+	if err := writeUDPDatagram(conn, payload); err != nil {
+		return false, nil, false, err
+	}
+	socksudp.CountUpload(ctx, len(payload))
+	bufPtr := udpDirectBufPool.Get().(*[]byte)
+	defer udpDirectBufPool.Put(bufPtr)
+	buf := *bufPtr
+	n, err := conn.Read(buf)
+	if err != nil {
+		return true, nil, false, err
+	}
+	return true, append([]byte(nil), buf[:n]...), false, nil
+}
+
 func (s *Service) exchangeUDPDirect(ctx context.Context, target string, payload []byte, listenerAddr string, policy auth.Result) (sent bool, reply []byte, err error) {
+	return s.exchangeUDPDirectCached(ctx, target, payload, listenerAddr, policy, nil)
+}
+
+func (s *Service) exchangeUDPDirectCached(ctx context.Context, target string, payload []byte, listenerAddr string, policy auth.Result, cache *directUDPCache) (sent bool, reply []byte, err error) {
 	source, err := s.effectiveLocalIP(listenerAddr, cmp.Or(s.cfg.Jumper, target), policy)
 	if err != nil {
 		return false, nil, err
 	}
-	conn, err := s.udpRoute.Dial(ctx, target, source, s.udpTimeout())
-	if err != nil {
-		return false, nil, err
+	cacheKey := ""
+	if cache != nil && s.cfg.Jumper == "" && isLiteralIPTarget(target) {
+		cacheKey = source + "|" + target
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if err := conn.SetDeadline(time.Now().Add(s.udpTimeout())); err != nil {
-		return false, nil, err
+	var conn net.Conn
+	fromCache := false
+	if cacheKey != "" {
+		conn = cache.Acquire(cacheKey)
+		fromCache = conn != nil
 	}
-	socksudp.TrackOutbound(ctx, conn, "")
-	if err := ctx.Err(); err != nil {
-		return false, nil, err
+	if conn == nil {
+		conn, err = s.udpRoute.Dial(ctx, target, source, s.udpTimeout())
+		if err != nil {
+			return false, nil, err
+		}
 	}
-	if err := writeUDPDatagram(conn, payload); err != nil {
-		return false, nil, err
+	sent, reply, reusable, err := s.doDirectUDPExchange(ctx, conn, payload, cacheKey != "")
+	if reusable && cacheKey != "" {
+		cache.Release(cacheKey, conn)
+		return sent, reply, nil
 	}
-	socksudp.CountUpload(ctx, len(payload))
-	buf := make([]byte, 65535)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return true, nil, err
+	_ = conn.Close()
+	if err != nil && !sent && fromCache && ctx.Err() == nil {
+		conn, err = s.udpRoute.Dial(ctx, target, source, s.udpTimeout())
+		if err != nil {
+			return false, nil, err
+		}
+		sent, reply, reusable, err = s.doDirectUDPExchange(ctx, conn, payload, cacheKey != "")
+		if reusable && cacheKey != "" {
+			cache.Release(cacheKey, conn)
+			return sent, reply, nil
+		}
+		_ = conn.Close()
 	}
-	return true, buf[:n], nil
+	return sent, reply, err
 }
 
 func (s *Service) exchangeUDPViaParent(ctx context.Context, target string, payload []byte, clientAddr, listenerAddr string, policy auth.Result, retryBudget *utils.ByteRateLimiter) (string, []byte, error) {
@@ -870,16 +1098,47 @@ func (s *Service) exchangeUDPViaParent(ctx context.Context, target string, paylo
 	if err != nil {
 		return "", nil, err
 	}
-	assoc, err := s.openParentUDPAssociation(ctx, endpoint, source)
-	if err != nil {
-		return "", nil, err
-	}
-	defer assoc.Close()
-	if err := ctx.Err(); err != nil {
-		return "", nil, err
-	}
 	parent, _, _ := strings.Cut(endpoint.Addr, "/")
-	return assoc.ExchangeRetry(ctx, target, payload, s.udpTimeout(), "socks5://"+parent, retryBudget)
+	upstream := "socks5://" + parent
+	if s.udpAssocCache == nil {
+		assoc, err := s.openParentUDPAssociation(ctx, endpoint, source)
+		if err != nil {
+			return "", nil, err
+		}
+		defer assoc.Close()
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		return assoc.ExchangeRetry(ctx, target, payload, s.udpTimeout(), upstream, retryBudget)
+	}
+	key := socksudp.FormatAssociationCacheKey(endpoint, s.cfg.ParentType, endpoint.User, endpoint.Pass, source, s.cfg.UDPKeyRule, clientAddr, listenerAddr)
+	assoc := s.udpAssocCache.Acquire(key)
+	fromCache := assoc != nil
+	if assoc == nil {
+		assoc, err = s.openParentUDPAssociation(ctx, endpoint, source)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	from, reply, reusable, err := assoc.ExchangeCached(ctx, target, payload, s.udpTimeout(), upstream, retryBudget)
+	if reusable {
+		s.udpAssocCache.Release(key, assoc)
+		return from, reply, nil
+	}
+	_ = assoc.Close()
+	if err != nil && fromCache && errors.Is(err, socksudp.ErrStaleAssociation) && ctx.Err() == nil {
+		assoc, err = s.openParentUDPAssociation(ctx, endpoint, source)
+		if err != nil {
+			return "", nil, err
+		}
+		from, reply, reusable, err = assoc.ExchangeCached(ctx, target, payload, s.udpTimeout(), upstream, retryBudget)
+		if reusable {
+			s.udpAssocCache.Release(key, assoc)
+			return from, reply, nil
+		}
+		_ = assoc.Close()
+	}
+	return from, reply, err
 }
 
 func (s *Service) selectUDPParent(clientAddr, target string, policy auth.Result) (utils.UpstreamEndpoint, func(), error) {
@@ -897,6 +1156,10 @@ func (s *Service) selectUDPParent(clientAddr, target string, policy auth.Result)
 		release()
 		return utils.UpstreamEndpoint{}, func() {}, err
 	}
+	if endpoint.IsLuminati() {
+		release()
+		return utils.UpstreamEndpoint{}, func() {}, errors.New("SOCKS5 upstream luminati mode is unsupported; use a standard SOCKS5 upstream")
+	}
 	if endpoint.Proto != "socks" {
 		release()
 		return utils.UpstreamEndpoint{}, func() {}, fmt.Errorf("udp parent requires SOCKS upstream, got %s", endpoint.Proto)
@@ -911,12 +1174,14 @@ func (s *Service) parentTransport() transport.Options {
 	return transport.Options{
 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
 		TCPSCipher: s.cfg.ParentTCPS,
-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes, CABytes: s.cfg.CABytes,
 		TLSSingle:  s.cfg.ParentTLSSingle,
 		EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
 		SSHUser: s.cfg.SSHUser, SSHPass: s.cfg.SSHPass, SSHKey: s.cfg.SSHKey,
 		SSHKeyPassphrase: s.cfg.SSHKeyPassphrase,
+		SSHKnownHosts:    s.cfg.SSHKnownHosts,
+		SSHHostKeySHA256: s.cfg.SSHHostKeySHA256,
 		Timeout:          s.cfg.Timeout, Jumper: s.cfg.Jumper, Resolver: s.resolver,
 	}
 }
@@ -1022,6 +1287,9 @@ func (s *Service) dialViaParent(ctx context.Context, target, clientAddr, listene
 	endpoint, err := utils.ParseUpstreamEndpoint(upAddr, "socks")
 	if err != nil {
 		return nil, err
+	}
+	if endpoint.IsLuminati() {
+		return nil, errors.New("SOCKS5 upstream luminati mode is unsupported; use a standard SOCKS5 upstream")
 	}
 	if endpoint.Proto != "socks" {
 		return nil, fmt.Errorf("socks service requires SOCKS upstream, got %s", endpoint.Proto)

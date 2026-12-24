@@ -126,7 +126,16 @@ func readHTTPHead(r *bufio.Reader, limit int) ([]byte, error) {
 // BufferedProxyRequest checks framing before net/http canonicalizes fields.
 // Its reader retains the body and any optimistic tunnel bytes.
 func BufferedProxyRequest(r io.Reader, limit int) (*bufio.Reader, error) {
-	br := bufio.NewReader(r)
+	return BufferedProxyRequestSize(r, limit, 4096)
+}
+
+// BufferedProxyRequestSize checks HTTP request framing using a bufio.Reader of
+// at least bufSize bytes (values below 64 fall back to 4096).
+func BufferedProxyRequestSize(r io.Reader, limit, bufSize int) (*bufio.Reader, error) {
+	if bufSize < 64 {
+		bufSize = 4096
+	}
+	br := bufio.NewReaderSize(r, bufSize)
 	head, err := readHTTPHead(br, limit)
 	if err != nil {
 		return nil, err
@@ -134,7 +143,21 @@ func BufferedProxyRequest(r io.Reader, limit int) (*bufio.Reader, error) {
 	if err := validateHTTPHostHead(head); err != nil {
 		return nil, err
 	}
-	return bufio.NewReader(io.MultiReader(bytes.NewReader(head), br)), nil
+	if n := br.Buffered(); n > 0 {
+		extra, _ := br.Peek(n)
+		head = append(head, extra...)
+		_, _ = br.Discard(n)
+	}
+	if origBR, ok := r.(*bufio.Reader); ok && origBR != br {
+		if n := origBR.Buffered(); n > 0 {
+			extra, _ := origBR.Peek(n)
+			head = append(head, extra...)
+			_, _ = origBR.Discard(n)
+		}
+	}
+	out := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(head), r), max(bufSize, len(head)))
+	_, _ = out.Peek(len(head))
+	return out, nil
 }
 
 // ReadConnectReply stops at the final HTTP header boundary. The caller reads

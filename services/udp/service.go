@@ -5,44 +5,51 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"goproxy/filter"
+	"goproxy/lb"
 	"goproxy/transport"
 	"goproxy/utils"
 )
 
 type Config struct {
-	LocalAddrs      []string
-	ParentAddrs     []string
-	ParentType      string
-	CertFile        string
-	KeyFile         string
-	CertBytes       []byte
-	KeyBytes        []byte
-	EncryptKey      string
-	Compress        bool
-	KCPKey          string
-	KCPConfig       *transport.KCPConfig
-	Timeout         time.Duration
-	RateLimit       int64
-	IPRate          int64
-	PortRate        int64
-	TrafficURL      string
-	TrafficMode     string
-	TrafficInterval time.Duration
-	FastGlobal      bool
-	IPAllowFile     string
-	IPDenyFile      string
-	LockPort        bool
-	BindListen      bool
-	BindIPs         []string
-	BindRefresh     time.Duration
+	LocalAddrs           []string
+	ParentAddrs          []string
+	ParentType           string
+	CertFile             string
+	KeyFile              string
+	CertBytes            []byte
+	KeyBytes             []byte
+	CABytes              []byte
+	EncryptKey           string
+	Compress             bool
+	KCPKey               string
+	KCPConfig            *transport.KCPConfig
+	Timeout              time.Duration
+	GCInterval           time.Duration
+	LBRetryTime          time.Duration
+	LBDisableHealthCheck bool
+	RateLimit            int64
+	IPRate               int64
+	PortRate             int64
+	TrafficURL           string
+	TrafficMode          string
+	TrafficInterval      time.Duration
+	FastGlobal           bool
+	IPAllowFile          string
+	IPDenyFile           string
+	LockPort             bool
+	BindListen           bool
+	BindIPs              []string
+	BindRefresh          time.Duration
 }
 
 type Service struct {
 	cfg          Config
+	balancer     *lb.Balancer
 	ipFilt       *filter.IPFilter
 	byteRate     *utils.KeyedByteRateLimiter
 	bindSelector *utils.BindSelector
@@ -62,6 +69,9 @@ func New(cfg Config) (*Service, error) {
 	if cfg.RateLimit < 0 || cfg.IPRate < 0 || cfg.PortRate < 0 {
 		return nil, fmt.Errorf("udp rate limits cannot be negative")
 	}
+	if cfg.Timeout < 0 || cfg.GCInterval < 0 || cfg.LBRetryTime < 0 {
+		return nil, fmt.Errorf("udp timeouts cannot be negative")
+	}
 	if err := utils.ValidateTrafficMode(cfg.TrafficMode); err != nil {
 		return nil, err
 	}
@@ -80,6 +90,30 @@ func New(cfg Config) (*Service, error) {
 			return nil, err
 		}
 	}
+	hasParent := false
+	for _, raw := range cfg.ParentAddrs {
+		host, _ := utils.SplitUpstreamWeight(raw)
+		if strings.TrimSpace(host) != "" {
+			hasParent = true
+			break
+		}
+	}
+	if !hasParent {
+		return nil, fmt.Errorf("udp requires at least one non-empty parent address")
+	}
+	probeNet := "udp"
+	if cfg.ParentType != "" && cfg.ParentType != "udp" {
+		probeNet = "tcp"
+	}
+	s.balancer = lb.NewWithProbe(cfg.ParentAddrs, lb.RoundRobin, false, false,
+		cfg.LBRetryTime, cfg.Timeout, lb.ProbeRoute{
+			Network:            probeNet,
+			Bind:               s.bindSelector,
+			Listeners:          cfg.LocalAddrs,
+			MirrorPort:         len(cfg.LocalAddrs) > 1 && !cfg.LockPort,
+			InitiallyHealthy:   true,
+			DisableHealthCheck: cfg.LBDisableHealthCheck,
+		})
 	return s, nil
 }
 
@@ -131,6 +165,7 @@ func (s *Service) Stop() {
 	}
 	s.kcpSessions.Close()
 	s.workers.Wait()
+	s.balancer.Close()
 	utils.FlushGlobalTraffic(s.cfg.TrafficURL, "")
 }
 
@@ -138,7 +173,9 @@ func (s *Service) serveUDP(ctx context.Context, l *utils.UDPListener) {
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 	defer stop()
 	defer l.Close()
-	buf := make([]byte, 65535)
+	bufPtr := udpPacketBufPool.Get().(*[]byte)
+	defer udpPacketBufPool.Put(bufPtr)
+	buf := *bufPtr
 	read := func() (utils.UDPPacketAddr, []byte, error) {
 		for {
 			n, path, err := l.ReadPacket(buf)
@@ -152,7 +189,11 @@ func (s *Service) serveUDP(ctx context.Context, l *utils.UDPListener) {
 	}
 	err := ServeFlows(ctx, 0, read, func(ctx context.Context, path utils.UDPPacketAddr) (*Flow, error) {
 		listener, client := path.Local.String(), path.String()
-		parent := s.targetAddr(s.cfg.ParentAddrs[0], listener)
+		up := s.balancer.Select(client, "")
+		if up == nil {
+			return nil, fmt.Errorf("udp: no upstream available")
+		}
+		parent := s.targetAddr(up.Addr, listener)
 		peer, err := s.dial(ctx, parent, listener, client)
 		if err != nil {
 			return nil, err
@@ -174,7 +215,8 @@ func (s *Service) serveUDP(ctx context.Context, l *utils.UDPListener) {
 		rate := utils.NewByteRateLimiter(s.cfg.RateLimit)
 		return &Flow{
 			Peer: peer, Reply: l.ReplyTo(path), Upload: rate, Download: rate, Total: total,
-			AddBytes: report.Add,
+			IdleTimeout: s.cfg.GCInterval,
+			AddBytes:    report.Add,
 			Finish: func(n int64) {
 				releaseTotal()
 				report.Finish(n)
@@ -211,7 +253,7 @@ func (s *Service) dial(ctx context.Context, parent, listener, client string) (ne
 func (s *Service) parentDialer(source string) (transport.Dialer, error) {
 	cfg := s.cfg
 	return transport.NewDialer(transport.Options{
-		Type: cfg.ParentType, CertBytes: cfg.CertBytes, KeyBytes: cfg.KeyBytes,
+		Type: cfg.ParentType, CertBytes: cfg.CertBytes, KeyBytes: cfg.KeyBytes, CABytes: cfg.CABytes,
 		CertFile: cfg.CertFile, KeyFile: cfg.KeyFile, Timeout: cfg.Timeout,
 		KCPKey: cfg.KCPKey, KCPConfig: cfg.KCPConfig, KCPSessions: &s.kcpSessions,
 		EncryptKey: cfg.EncryptKey, Compress: cfg.Compress, LocalIP: source,

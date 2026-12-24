@@ -26,39 +26,50 @@ import (
 	"goproxy/utils"
 )
 
+const defaultTunnelTCPSPassword = "snail007's_goproxy"
+
+func defaultTunnelTCPS(cfg utils.StreamCipherConfig) utils.StreamCipherConfig {
+	if cfg.Password == "" {
+		cfg.Password = defaultTunnelTCPSPassword
+	}
+	return cfg
+}
+
 // BridgeConfig configures the bridge service.
 type BridgeConfig struct {
 	LocalTLSSingle bool
-	LocalWS utils.WSCipherConfig
-	ListenAddr  string
-	LocalType   string
-	CertFile    string
-	KeyFile     string
-	CertBytes   []byte
-	KeyBytes    []byte
-	EncryptKey  string
-	Compress    bool
-	KCPKey      string
-	KCPConfig   *transport.KCPConfig
-	Timeout     time.Duration
-	IPAllowFile string
-	IPDenyFile  string
-	ClientKeys  []string
-	P2P         bool
-	P2PPort     string
+	LocalWS        utils.WSCipherConfig
+	LocalTCPS      utils.StreamCipherConfig
+	ListenAddr     string
+	LocalType      string
+	CertFile       string
+	KeyFile        string
+	CertBytes      []byte
+	KeyBytes       []byte
+	CABytes        []byte
+	EncryptKey     string
+	Compress       bool
+	KCPKey         string
+	KCPConfig      *transport.KCPConfig
+	Timeout        time.Duration
+	IPAllowFile    string
+	IPDenyFile     string
+	ClientKeys     []string
+	P2P            bool
+	P2PPort        string
 }
 
 // Bridge accepts connections from both server and client, pairing them by key.
 type Bridge struct {
-	cfg    BridgeConfig
-	ipFilt *filter.IPFilter
-	mu     sync.Mutex
+	cfg     BridgeConfig
+	ipFilt  *filter.IPFilter
+	mu      sync.Mutex
 	clients map[string]map[int]*smux.Session
 	changed chan struct{}
 	keys    map[string]struct{}
 	cancel  context.CancelFunc
 	ln      net.Listener
-	done chan struct{}
+	done    chan struct{}
 }
 
 func NewBridge(cfg BridgeConfig) (*Bridge, error) {
@@ -86,13 +97,15 @@ func (b *Bridge) Start(ctx context.Context) error {
 	}
 
 	lOpts := transport.Options{
-		TLSSingle: b.cfg.LocalTLSSingle,
+		TLSSingle:  b.cfg.LocalTLSSingle,
 		Type:       b.cfg.LocalType,
 		WSCipher:   b.cfg.LocalWS,
+		TCPSCipher: defaultTunnelTCPS(b.cfg.LocalTCPS),
 		CertFile:   b.cfg.CertFile,
 		KeyFile:    b.cfg.KeyFile,
 		CertBytes:  b.cfg.CertBytes,
 		KeyBytes:   b.cfg.KeyBytes,
+		CABytes:    b.cfg.CABytes,
 		EncryptKey: b.cfg.EncryptKey,
 		KCPKey:     b.cfg.KCPKey,
 		KCPConfig:  b.cfg.KCPConfig,
@@ -346,32 +359,34 @@ func (b *Bridge) relayStream(ctx context.Context, reg registration, incoming *sm
 
 // ServerConfig configures the server (exposes ports on the public side).
 type ServerConfig struct {
-	ParentWS utils.WSCipherConfig
-	BridgeAddr  string
-	ParentType  string
-	CertFile    string
-	KeyFile     string
-	CertBytes   []byte
-	KeyBytes    []byte
-	EncryptKey  string
-	Compress    bool
-	KCPKey      string
-	KCPConfig   *transport.KCPConfig
-	Timeout     time.Duration
-	Jumper      string
-	Key         string // identifies which client to connect to
-	ServerID    string
+	ParentWS     utils.WSCipherConfig
+	ParentTCPS   utils.StreamCipherConfig
+	BridgeAddr   string
+	ParentType   string
+	CertFile     string
+	KeyFile      string
+	CertBytes    []byte
+	KeyBytes     []byte
+	CABytes      []byte
+	EncryptKey   string
+	Compress     bool
+	KCPKey       string
+	KCPConfig    *transport.KCPConfig
+	Timeout      time.Duration
+	Jumper       string
+	Key          string // identifies which client to connect to
+	ServerID     string
 	SessionCount int
-	Rules       []string // "listenAddr@targetHost:port"
-	HTTPHosts   []string
-	DefaultUDP  bool
-	P2P         bool
-	P2PPort     string
-	P2PKeyFile  string
-	P2PRetry    int
-	P2POnly     bool
-	IPAllowFile string
-	IPDenyFile  string
+	Rules        []string // "listenAddr@targetHost:port"
+	HTTPHosts    []string
+	DefaultUDP   bool
+	P2P          bool
+	P2PPort      string
+	P2PKeyFile   string
+	P2PRetry     int
+	P2POnly      bool
+	IPAllowFile  string
+	IPDenyFile   string
 }
 
 type Server struct {
@@ -551,17 +566,19 @@ func (s *Server) parseRoutes() ([]utils.TunnelRoute, error) {
 func (s *Server) bridgeDialer(sessions *transport.KCPSessionPool) (transport.Dialer, error) {
 	return transport.NewDialer(transport.Options{
 		KCPSessions: sessions,
-		Type:       s.cfg.ParentType,
-		WSCipher:   s.cfg.ParentWS,
-		CertFile:   s.cfg.CertFile,
-		KeyFile:    s.cfg.KeyFile,
-		CertBytes:  s.cfg.CertBytes,
-		KeyBytes:   s.cfg.KeyBytes,
-		EncryptKey: s.cfg.EncryptKey,
-		KCPKey:     s.cfg.KCPKey,
-		KCPConfig:  s.cfg.KCPConfig,
-		Timeout:    s.cfg.Timeout,
-		Jumper:     s.cfg.Jumper,
+		Type:        s.cfg.ParentType,
+		WSCipher:    s.cfg.ParentWS,
+		TCPSCipher:  defaultTunnelTCPS(s.cfg.ParentTCPS),
+		CertFile:    s.cfg.CertFile,
+		KeyFile:     s.cfg.KeyFile,
+		CertBytes:   s.cfg.CertBytes,
+		KeyBytes:    s.cfg.KeyBytes,
+		CABytes:     s.cfg.CABytes,
+		EncryptKey:  s.cfg.EncryptKey,
+		KCPKey:      s.cfg.KCPKey,
+		KCPConfig:   s.cfg.KCPConfig,
+		Timeout:     s.cfg.Timeout,
+		Jumper:      s.cfg.Jumper,
 	})
 }
 
@@ -677,6 +694,20 @@ func (pool *bridgePool) session(ctx context.Context, slot *bridgeSlot) (*smux.Se
 		return nil, false, err
 	}
 	_ = conn.SetDeadline(time.Time{})
+	if strings.EqualFold(pool.server.cfg.ParentType, "tcp") {
+		// Plain TCP carries no record boundary between registration and the
+		// first smux SYN. Official v15.2 bridge -t tcp reads registration
+		// through a temporary buffered reader, so back-to-back writes on a
+		// brand-new connection can coalesce and lose the opening smux frame.
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			_ = conn.Close()
+			return nil, false, ctx.Err()
+		}
+	}
 	sess, err := smux.Client(conn, smux.DefaultConfig())
 	if err != nil {
 		_ = conn.Close()
@@ -808,33 +839,35 @@ func rewriteHTTPHostConn(conn net.Conn, host string) net.Conn {
 
 // ClientConfig configures the client (runs behind NAT).
 type ClientConfig struct {
-	ParentWS utils.WSCipherConfig
-	BridgeAddr string
-	ParentType string
-	CertFile   string
-	KeyFile    string
-	CertBytes  []byte
-	KeyBytes   []byte
-	EncryptKey string
-	Compress   bool
-	KCPKey     string
-	KCPConfig  *transport.KCPConfig
-	Timeout    time.Duration
-	Jumper     string
-	Key        string
+	ParentWS     utils.WSCipherConfig
+	ParentTCPS   utils.StreamCipherConfig
+	BridgeAddr   string
+	ParentType   string
+	CertFile     string
+	KeyFile      string
+	CertBytes    []byte
+	KeyBytes     []byte
+	CABytes      []byte
+	EncryptKey   string
+	Compress     bool
+	KCPKey       string
+	KCPConfig    *transport.KCPConfig
+	Timeout      time.Duration
+	Jumper       string
+	Key          string
 	SessionCount int
-	P2P        bool
-	P2PPort    string
-	P2PKeyFile string
+	P2P          bool
+	P2PPort      string
+	P2PKeyFile   string
 }
 
 type Client struct {
-	cfg     ClientConfig
-	direct  directConfig
-	peers   *directPeers
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
+	cfg    ClientConfig
+	direct directConfig
+	peers  *directPeers
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -921,17 +954,19 @@ func (c *Client) connectAndServe(ctx context.Context, dialer transport.Dialer, w
 func (c *Client) bridgeDialer(sessions *transport.KCPSessionPool) (transport.Dialer, error) {
 	return transport.NewDialer(transport.Options{
 		KCPSessions: sessions,
-		Type:       c.cfg.ParentType,
-		WSCipher:   c.cfg.ParentWS,
-		CertFile:   c.cfg.CertFile,
-		KeyFile:    c.cfg.KeyFile,
-		CertBytes:  c.cfg.CertBytes,
-		KeyBytes:   c.cfg.KeyBytes,
-		EncryptKey: c.cfg.EncryptKey,
-		KCPKey:     c.cfg.KCPKey,
-		KCPConfig:  c.cfg.KCPConfig,
-		Timeout:    c.cfg.Timeout,
-		Jumper:     c.cfg.Jumper,
+		Type:        c.cfg.ParentType,
+		WSCipher:    c.cfg.ParentWS,
+		TCPSCipher:  defaultTunnelTCPS(c.cfg.ParentTCPS),
+		CertFile:    c.cfg.CertFile,
+		KeyFile:     c.cfg.KeyFile,
+		CertBytes:   c.cfg.CertBytes,
+		KeyBytes:    c.cfg.KeyBytes,
+		CABytes:     c.cfg.CABytes,
+		EncryptKey:  c.cfg.EncryptKey,
+		KCPKey:      c.cfg.KCPKey,
+		KCPConfig:   c.cfg.KCPConfig,
+		Timeout:     c.cfg.Timeout,
+		Jumper:      c.cfg.Jumper,
 	})
 }
 
@@ -986,7 +1021,12 @@ func (c *Client) timeout() time.Duration {
 }
 
 func (c *Client) handleStream(ctx context.Context, stream *smux.Stream, headers *textproto.Pipeline, seq uint, deadline time.Time, workers *sync.WaitGroup) {
-	defer stream.Close()
+	closeControl := true
+	defer func() {
+		if closeControl {
+			_ = stream.Close()
+		}
+	}()
 	br := bufio.NewReader(stream)
 	_ = stream.SetReadDeadline(deadline)
 	header, err := readStreamHeader(br)
@@ -1035,8 +1075,27 @@ func (c *Client) handleStream(ctx context.Context, stream *smux.Stream, headers 
 			return
 		}
 		defer direct.Close()
-		_ = stream.Close()
+		// Drain the control stream in the background until peer EOF, context
+		// cancellation, or timeout so a third-party bridge (e.g. v15.2) always
+		// finishes forwarding the pairing ack to the server before observing
+		// EOF on the client side.
+		closeControl = false
+		controlStream := stream
+		drainTimeout := c.timeout()
+		workers.Go(func() {
+			stopDrain := context.AfterFunc(ctx, func() { _ = controlStream.Close() })
+			defer func() {
+				stopDrain()
+				_ = controlStream.Close()
+			}()
+			_ = controlStream.SetReadDeadline(time.Now().Add(drainTimeout))
+			var drain [1]byte
+			_, _ = controlStream.Read(drain[:])
+		})
 		if proto == "p2u" {
+			if c.cfg.Compress {
+				direct = transport.SnappyStream(direct)
+			}
 			c.forwardUDP(ctx, direct, direct, targetAddr)
 		} else {
 			if c.cfg.Compress {
@@ -1048,6 +1107,11 @@ func (c *Client) handleStream(ctx context.Context, stream *smux.Stream, headers 
 	}
 	_ = stream.SetReadDeadline(time.Time{})
 	if proto == "udp" {
+		if c.cfg.Compress {
+			payload := transport.SnappyStream(&utils.ReaderConn{Conn: stream, Reader: br})
+			c.forwardUDP(ctx, payload, payload, targetAddr)
+			return
+		}
 		c.forwardUDP(ctx, stream, br, targetAddr)
 		return
 	}
@@ -1100,11 +1164,15 @@ func (c *Client) handleP2PStream(ctx context.Context, stream *smux.Stream, line,
 		return
 	}
 	defer direct.Close()
+	var payload net.Conn = direct
+	if c.cfg.Compress {
+		payload = transport.SnappyStream(direct)
+	}
 	switch proto {
 	case "tcp":
-		c.handleP2PTCP(ctx, direct, targetAddr)
+		c.handleP2PTCP(ctx, payload, targetAddr)
 	case "udp":
-		c.forwardUDP(ctx, direct, direct, targetAddr)
+		c.forwardUDP(ctx, payload, payload, targetAddr)
 	default:
 		utils.Warn("tunnel client: unknown P2P proto %s", proto)
 	}

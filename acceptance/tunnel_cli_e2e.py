@@ -33,6 +33,7 @@ from collections import Counter
 import contextlib
 import ctypes
 from dataclasses import dataclass, field
+from datetime import datetime
 import errno
 import gzip
 import hashlib
@@ -64,7 +65,7 @@ UDP_CASES = ("udp", "udp-sources", "udp-empty-request", "udp-empty-reply", "udp-
 BRIDGE_HEAD_START = 2
 ROUTE_HEAD_START = 6
 EXCHANGE_TIMEOUT = 12
-RUN_TIMEOUT = 540
+RUN_TIMEOUT = 680
 
 
 class CheckFailed(Exception):
@@ -219,8 +220,31 @@ def paused_bridge(bridge):
             os.kill(bridge.pid, signal.SIGCONT)
 
 
+async def wait_for_sockets(roles, checks, max_wait=BRIDGE_HEAD_START, settle=0.15):
+    """Poll /proc socket tables until expected sockets appear or max_wait elapses."""
+    deadline = asyncio.get_running_loop().time() + max_wait
+    while True:
+        for role, proc in roles.items():
+            if proc.returncode is not None:
+                raise CheckFailed(f"{role}-exited-before-request")
+        try:
+            if all(
+                any(predicate(flow) for flow in owned_sockets(roles[role].pid, proto))
+                for role, proto, predicate in checks
+            ):
+                if settle > 0:
+                    await asyncio.sleep(settle)
+                return
+        except OSError:
+            pass
+        now = asyncio.get_running_loop().time()
+        if now >= deadline:
+            raise CheckFailed("socket-readiness-timeout")
+        await asyncio.sleep(min(0.05, deadline - now))
+
+
 async def tcp_exchange(target, entry, bridge, roles, *, direct=False, timeout=EXCHANGE_TIMEOUT,
-                       mapping_tap=None, udp_bridge=False):
+                       mapping_tap=None, udp_bridge=False, shared_direct=False):
     loop = asyncio.get_running_loop()
     request = secrets.token_bytes(REQUEST_SIZE)
     target_verified = asyncio.Event()
@@ -248,7 +272,7 @@ async def tcp_exchange(target, entry, bridge, roles, *, direct=False, timeout=EX
                 paused.enter_context(paused_bridge(roles["bridge"]))
             reply = secrets.token_bytes(REPLY_SIZE)
             await loop.sock_sendall(conn, reply)
-            if udp_bridge:
+            if shared_direct:
                 await first_reply.wait()
                 paused.close()
                 roles["bridge"].terminate()
@@ -279,7 +303,7 @@ async def tcp_exchange(target, entry, bridge, roles, *, direct=False, timeout=EX
                 raise CheckFailed("entry-connect-failed") from None
             await loop.sock_sendall(probe, request)
             reply = await read_exact(probe, REPLY_SIZE)
-            if udp_bridge:
+            if shared_direct:
                 first_reply.set()
                 challenge = await read_exact(probe, 64)
                 await loop.sock_sendall(probe, challenge[::-1])
@@ -655,9 +679,29 @@ class MappingTap:
             capture = self.links[link] = bytearray()
 
             async def forward(src, dst, prefix=None):
+                split_reg = prefix is not None
                 while data := await src.read(65536):
                     if prefix is not None and len(prefix) < 65536:
                         prefix.extend(data[:65536-len(prefix)])
+                    if split_reg:
+                        split_reg = False
+                        reg_end = 1
+                        if len(data) >= 1 and data[0] == 4:
+                            ok = True
+                            for _ in range(2):
+                                if reg_end + 8 > len(data):
+                                    ok = False
+                                    break
+                                size, = struct.unpack_from("<Q", data, reg_end)
+                                reg_end += 8 + size
+                                if size == 0 or size > 8192 or reg_end > len(data):
+                                    ok = False
+                                    break
+                            if ok and reg_end < len(data):
+                                dst.write(data[:reg_end])
+                                await dst.drain()
+                                await asyncio.sleep(0.05)
+                                data = data[reg_end:]
                     dst.write(data)
                     observe = self.on_reply if prefix is None else None
                     submitted = asyncio.get_running_loop().time() if observe else None
@@ -747,6 +791,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
     udp_bridge = link in ("kcp", "quic")
     proto = "tcp" if profile.startswith("tcp") else "udp"
     direct = profile.endswith("-p2p")
+    shared_direct = udp_bridge and direct
     fallback = profile.endswith("-fallback")
     dropped = profile == "tcp-drop-fallback"
     retry = profile == "tcp-retry-p2p"
@@ -796,10 +841,10 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             bridge_guard.close()
             carrier = "tcp" if link == "plain" else link
             local_transport, parent_transport = list(cert_args), list(cert_args)
-            if link == "plain" or udp_bridge:
+            if link == "plain" or udp_bridge or (link == "tls" and server == "server"):
                 local_transport.extend(["-t", carrier])
                 parent_transport.extend(["-T", carrier])
-            if udp_bridge:
+            if shared_direct:
                 local_transport.extend(["--ip-deny", "str://127.0.0.2"])
             discovery_args = []
             discovery = bridge
@@ -820,10 +865,19 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 local_transport.extend(["--p2p-port", str(alternate.getsockname()[1])])
                 alternate.close()
             await spawn(roles, "bridge", binaries[matrix[1]], [bridge_cmd, *local_transport, "-p", parent], work)
-            await asyncio.sleep(BRIDGE_HEAD_START)
+            if direct or fallback:
+                await asyncio.sleep(BRIDGE_HEAD_START)
+            else:
+                b_proto = "udp" if udp_bridge else "tcp"
+                b_state = "07" if udp_bridge else "0A"
+                await wait_for_sockets(
+                    roles,
+                    [("bridge", b_proto, lambda f: f.local_port == bridge[1] and f.state == b_state)],
+                    max_wait=BRIDGE_HEAD_START, settle=0.15,
+                )
             if (direct or dropped or key_mismatch) and not reuse:
                 await check_bridge_discovery(discovery)
-            if udp_bridge:
+            if shared_direct:
                 await check_discovery_denial(discovery)
             endpoint_args = [*parent_transport, "--k", key]
             if direct or fallback:
@@ -846,7 +900,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 discovery_args = ["--p2p-port", str(sink.get_extra_info("sockname")[1])]
                 endpoint_args.extend(["--timeout", "2000"])
             endpoint_args.extend(discovery_args)
-            if profile == "tcp-compressed":
+            if profile in ("tcp-compressed", "udp-compressed"):
                 endpoint_args.append("--c")
             server_extra, client_extra = [], []
             if retry:
@@ -858,7 +912,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                     path = Path(work) / f"direct-{role}.key"
                     path.write_bytes(secrets.token_bytes(16) if key_mismatch and role == "server" else shared)
                     extra.extend(["--p2p-key-file", str(path)])
-            endpoint_parent = f":{bridge[1]}" if udp_bridge else parent
+            endpoint_parent = f":{bridge[1]}" if shared_direct else parent
             server_parent = endpoint_parent
             if profile == "tcp-mapping" or fallback:
                 mapping = str(secrets.randbelow(900000) + 100000)
@@ -890,7 +944,19 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             await spawn(roles, "server", binaries[matrix[0]], server_args, work)
             if loss:
                 reflector.server_pid = roles["server"].pid
-            await asyncio.sleep(ROUTE_HEAD_START)
+            if direct or fallback:
+                await asyncio.sleep(ROUTE_HEAD_START)
+            else:
+                s_proto = "tcp" if proto == "tcp" else "udp"
+                s_state = "0A" if proto == "tcp" else "07"
+                checks = [("server", s_proto, lambda f: f.local_port == entry[1] and f.state == s_state)]
+                if not udp_bridge:
+                    checks.append(
+                        ("client", "tcp", lambda f: f.on_loopback and f.remote_port == bridge[1] and f.state == "01"),
+                    )
+                await wait_for_sockets(
+                    roles, checks, max_wait=ROUTE_HEAD_START, settle=3.0 if (udp_bridge or "U" in matrix) else 0.8,
+                )
             for role, proc in roles.items():
                 if proc.returncode is not None:
                     raise CheckFailed(f"{role}-exited-before-request")
@@ -908,7 +974,8 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
             elif proto == "tcp":
                 payload = await tcp_exchange(target, entry, bridge, roles, direct=direct,
                                              timeout=35 if dropped else EXCHANGE_TIMEOUT,
-                                             mapping_tap=mapping_tap, udp_bridge=udp_bridge)
+                                             mapping_tap=mapping_tap, udp_bridge=udp_bridge,
+                                             shared_direct=shared_direct)
                 if mapping_tap is not None:
                     mapping_tap.verify(key, mapping, f"{LOOPBACK}:{target.getsockname()[1]}", payload, fallback=fallback)
                 if (dropped or retry) and len(reflector.punchers) < 2:
@@ -920,8 +987,24 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                 if profile == "tcp-fallback" and any(owned_sockets(roles[r].pid, "udp") for r in ("server", "client")):
                     raise CheckFailed("p2p-disabled-bridge-did-not-use-relay")
             else:
+                udp_verify = None
+                if udp_bridge:
+                    target_port = target.getsockname()[1]
+
+                    def verify_kcp_udp(peer):
+                        if Flow(True, bridge[1], 0, "07") not in owned_sockets(roles["bridge"].pid, "udp"):
+                            raise CheckFailed("bridge-shared-udp-listener")
+                        if Flow(True, entry[1], 0, "07") not in owned_sockets(roles["server"].pid, "udp"):
+                            raise CheckFailed("server-loopback-listener")
+                        if peer[0] != LOOPBACK or not any(
+                            f.local_port == peer[1] and f.remote_port in (target_port, 0)
+                            for f in owned_sockets(roles["client"].pid, "udp")
+                        ):
+                            raise CheckFailed("target-peer-is-not-cli-client")
+
+                    udp_verify = verify_kcp_udp
                 try:
-                    await udp_exchange(profile, target, entry, bridge, roles, direct=direct)
+                    await udp_exchange(profile, target, entry, bridge, roles, verify_target=udp_verify, direct=direct)
                 except CheckFailed as exc:
                     if profile == "udp-default-flag" and str(exc) == "udp-target-request-timeout":
                         pid = roles["server"].pid
@@ -929,7 +1012,7 @@ async def one_case(binaries, names, matrix, profile, link, cert_args, work, *, r
                                 Flow(True, entry[1], 0, "07") not in owned_sockets(pid, "udp")):
                             raise CheckFailed("udp-flag-opened-tcp-listener-only") from None
                     raise
-            if any(proc.returncode is not None for role, proc in roles.items() if not (udp_bridge and role == "bridge")):
+            if any(proc.returncode is not None for role, proc in roles.items() if not (shared_direct and role == "bridge")):
                 raise CheckFailed("role-exited-during-exchange")
     finally:
         try:
@@ -1086,7 +1169,20 @@ async def proxy_chain(binaries, matrix, transport, local_flags, parent_flags, wo
                 "-P", parent_url.format(parent=parent) if parent_url else parent,
                 "-T", "tcp" if parent_url else transport, *parent_flags,
             ], work)
-            await asyncio.sleep(BRIDGE_HEAD_START)
+            if check_probe:
+                await asyncio.sleep(BRIDGE_HEAD_START)
+            else:
+                p_proto = "udp" if transport in ("kcp", "quic") else "tcp"
+                p_state = "07" if p_proto == "udp" else "0A"
+                await wait_for_sockets(
+                    roles,
+                    [
+                        ("parent", p_proto, lambda f: f.local_port == parent_port and f.state == p_state),
+                        ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                    ],
+                    max_wait=BRIDGE_HEAD_START,
+                    settle=0.35 if transport in ("kcp", "quic") else 0.15,
+                )
             if any(proc.returncode is not None for proc in roles.values()):
                 raise CheckFailed("proxy-exited-before-request")
             async with asyncio.timeout(EXCHANGE_TIMEOUT):
@@ -1103,7 +1199,167 @@ async def proxy_chain(binaries, matrix, transport, local_flags, parent_flags, wo
         await finish(roles)
 
 
-async def transport_suite(binaries, fixture):
+async def http_plain_get_chain(binaries, matrix, work):
+    roles = {}
+    token = secrets.token_hex(8)
+    body = secrets.token_bytes(641)
+    origin_error = None
+    origin_seen = False
+
+    async def handle_origin(reader, writer):
+        nonlocal origin_error, origin_seen
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            first_line = head.split(b"\r\n", 1)[0]
+            if not first_line.startswith(f"GET /{token} HTTP/1.".encode("ascii")):
+                origin_error = "plain-http-request-line"
+                return
+            peer = writer.get_extra_info("peername")
+            local = writer.get_extra_info("sockname")
+            flow = Flow(True, peer[1], local[1], "01")
+            if peer[0] != LOOPBACK or flow not in owned_sockets(roles["parent"].pid, "tcp"):
+                origin_error = "plain-http-unexpected-owner"
+                return
+            origin_seen = True
+            header = (
+                f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(header + body)
+            await writer.drain()
+        except (OSError, EOFError, asyncio.LimitOverrunError):
+            origin_error = origin_error or "plain-http-origin-io"
+        finally:
+            writer.close()
+
+    try:
+        async with contextlib.AsyncExitStack() as stack:
+            origin = await stack.enter_async_context(await asyncio.start_server(handle_origin, LOOPBACK, 0))
+            target_port = origin.sockets[0].getsockname()[1]
+            with socket.socket() as pg, socket.socket() as eg:
+                pg.bind((LOOPBACK, 0))
+                eg.bind((LOOPBACK, 0))
+                parent_port, entry_port = pg.getsockname()[1], eg.getsockname()[1]
+            parent = f"{LOOPBACK}:{parent_port}"
+            await spawn(roles, "parent", binaries[matrix[1]], ["http", "-p", parent, "-t", "tcp"], work)
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "http", "-t", "tcp", "-p", f"{LOOPBACK}:{entry_port}", "--always", "-P", parent, "-T", "tcp",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+            try:
+                req = (
+                    f"GET http://{LOOPBACK}:{target_port}/{token} HTTP/1.1\r\n"
+                    f"Host: {LOOPBACK}:{target_port}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(req)
+                await writer.drain()
+                resp_head = await reader.readuntil(b"\r\n\r\n")
+                if not re.match(rb"HTTP/1\.[01] 200\b", resp_head):
+                    raise CheckFailed("plain-http-status")
+                if await reader.readexactly(len(body)) != body:
+                    raise CheckFailed("plain-http-body-mismatch")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            if origin_error:
+                raise CheckFailed(origin_error)
+            if not origin_seen:
+                raise CheckFailed("plain-http-origin-not-reached")
+    finally:
+        await finish(roles)
+
+
+async def proxy_chain_expect_failure(binaries, matrix, transport, local_flags, parent_flags, work):
+    roles = {}
+    loop = asyncio.get_running_loop()
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                sock.bind((LOOPBACK, 0))
+                sock.setblocking(False)
+                return sock
+
+            entry_guard, parent_guard, target = reserve(), reserve(), reserve()
+            entry_port, parent_port = entry_guard.getsockname()[1], parent_guard.getsockname()[1]
+            target.listen(2)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_guard.close()
+            await spawn(roles, "parent", binaries[matrix[1]],
+                        ["http", "-p", parent, "-t", transport, *local_flags], work, capture=True)
+            entry_guard.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "http", "-t", "tcp", "-p", f"{LOOPBACK}:{entry_port}", "--always",
+                "-P", parent, "-T", transport, *parent_flags,
+            ], work, capture=True)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            origin_reached = asyncio.Event()
+
+            async def watch_target():
+                try:
+                    conn, _ = await loop.sock_accept(target)
+                    origin_reached.set()
+                    conn.close()
+                except asyncio.CancelledError:
+                    return
+
+            watcher = asyncio.create_task(watch_target())
+            try:
+                addr = f"{LOOPBACK}:{target.getsockname()[1]}"
+                reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+                try:
+                    writer.write(f"CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode("ascii"))
+                    await writer.drain()
+                    async with asyncio.timeout(5):
+                        line = await reader.readline()
+                    if line.startswith(b"HTTP/1.1 200") or line.startswith(b"HTTP/1.0 200"):
+                        raise CheckFailed("untrusted-tls-cert-accepted")
+                    if line and not (line.startswith(b"HTTP/1.1 ") or line.startswith(b"HTTP/1.0 ")):
+                        raise CheckFailed("unexpected-proxy-response")
+                finally:
+                    writer.close()
+                    with contextlib.suppress(OSError):
+                        await writer.wait_closed()
+                if origin_reached.is_set():
+                    raise CheckFailed("untrusted-tls-cert-reached-origin")
+                for role, proc in roles.items():
+                    if proc.returncode is not None:
+                        raise CheckFailed(f"{role}-exited-during-tls-rejection")
+            finally:
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
+            # Verify at least one side logged an explicit TLS/certificate rejection.
+            await finish(roles)
+            diag = b""
+            for proc in roles.values():
+                if proc.stdout is not None:
+                    with contextlib.suppress(OSError, TimeoutError):
+                        diag += await asyncio.wait_for(proc.stdout.read(), 2)
+            roles.clear()
+            lower_diag = diag.lower()
+            if not any(tok in lower_diag for tok in (b"certificate", b"x509", b"tls:", b"unknown authority", b"bad cert")):
+                raise CheckFailed("missing-tls-rejection-diagnostic")
+    finally:
+        if roles:
+            await finish(roles)
+
+
+async def transport_suite(binaries, fixture, *, scope="supported"):
     prefix = Path(fixture) / "proxy"
     await upstream_command(binaries["U"], ["keygen", "-C", str(prefix)], fixture)
     cert = ["-C", str(prefix.with_suffix(".crt")), "-K", str(prefix.with_suffix(".key"))]
@@ -1168,6 +1424,71 @@ async def transport_suite(binaries, fixture):
                     baseline = False
             else:
                 report(stage, "PASS", "parent-delivered-request-and-entry-returned-reply")
+
+    baseline = True
+    for matrix in ("UU", "LL", "LU", "UL"):
+        stage = f"transport.http-plain-get.{matrix}"
+        if not baseline and matrix != "LL":
+            report(stage, "BLOCKED", "upstream-baseline")
+            continue
+        with tempfile.TemporaryDirectory(prefix="goproxy-plain-http-") as work:
+            result = await check_stage(stage, http_plain_get_chain(binaries, matrix, work),
+                                       "plain-http-get-via-parent", baseline=matrix == "UU",
+                                       timeout=EXCHANGE_TIMEOUT + 6)
+        failed |= bool(result)
+        if matrix == "UU":
+            baseline = not result
+
+    for service, service_profiles, routing in (
+        ("socks", [
+            ("tcp", "tcp", [], []),
+            ("tls", "tls", cert, cert),
+            ("kcp", "kcp", [], []),
+            ("ws", "ws", [], []),
+            ("wss", "wss", cert, cert),
+            ("conncrypt", "tcp", ["-z", password], ["-Z", password]),
+            ("snappy", "tcp", ["-m"], ["-M"]),
+        ], ("--always",)),
+        ("tcp", [
+            ("tcp", "tcp", [], []),
+            ("tls", "tls", cert, cert),
+            ("kcp", "kcp", [], []),
+            ("ws", "ws", [], []),
+            ("wss", "wss", cert, cert),
+            ("compress", "tcp", ["--c"], ["--C"]),
+        ], ()),
+    ):
+        for profile, transport, local_flags, parent_flags in service_profiles:
+            baseline = True
+            for matrix in ("UU", "LL", "LU", "UL"):
+                stage = f"transport.{service}-{profile}.{matrix}"
+                if not baseline and matrix != "LL":
+                    report(stage, "BLOCKED", "upstream-baseline")
+                    continue
+                effective_local = [*local_flags, "--local-tls-single"] if transport == "wss" and matrix == "UL" else local_flags
+                with tempfile.TemporaryDirectory(prefix=f"goproxy-{service}-") as work:
+                    case = proxy_chain(binaries, matrix, transport, effective_local, parent_flags, work,
+                                       service=service, routing=routing)
+                    result = await check_stage(stage, case, f"{service}-origin-round-trip",
+                                               baseline=matrix == "UU", timeout=EXCHANGE_TIMEOUT + 8)
+                failed |= bool(result)
+                if matrix == "UU":
+                    baseline = not result
+
+    baseline = True
+    for matrix in ("UU", "LL", "LU", "UL"):
+        stage = f"transport.udp-tls.{matrix}"
+        if not baseline and matrix != "LL":
+            report(stage, "BLOCKED", "upstream-baseline")
+            continue
+        with tempfile.TemporaryDirectory(prefix="goproxy-udp-tls-") as work:
+            case = udp_forward_chain(binaries, matrix, work, "udp", transport="tls", cert_args=cert)
+            result = await check_stage(stage, case, "udp-over-tls-round-trip",
+                                       baseline=matrix == "UU", timeout=EXCHANGE_TIMEOUT + 8)
+        failed |= bool(result)
+        if matrix == "UU":
+            baseline = not result
+
     for service, local, parent, routing, parent_url in (
         ("tcp", ["-m", "aes-128-ctr", "-z", password], ["-M", "aes-128-ctr", "-Z", password], [], None),
         ("socks", ["-w", password], ["-W", password], ["--always"], None),
@@ -1188,6 +1509,82 @@ async def transport_suite(binaries, fixture):
             failed |= bool(result)
             if matrix == "UU":
                 baseline = not result
+
+    # Verify L keygen self-signed & CA-signed leaf certs interoperate with U and enforce --ca trust.
+    l_self = Path(fixture) / "l-self"
+    l_ca = Path(fixture) / "l-ca"
+    l_srv = Path(fixture) / "l-srv"
+    l_cli = Path(fixture) / "l-cli"
+    bad_ca = Path(fixture) / "bad-ca"
+    bad_leaf = Path(fixture) / "bad-leaf"
+    keygen_ok = True
+    for name, cmd_args in (
+        ("self", ["keygen", "-C", str(l_self), "-n", LOOPBACK]),
+        ("ca", ["keygen", "-C", str(l_ca)]),
+        ("srv", ["keygen", "-s", "-C", str(l_ca), "-c", str(l_srv), "-n", LOOPBACK]),
+        ("cli", ["keygen", "-s", "-C", str(l_ca), "-c", str(l_cli), "-n", LOOPBACK]),
+        ("bad-ca", ["keygen", "-C", str(bad_ca)]),
+        ("bad-leaf", ["keygen", "-s", "-C", str(bad_ca), "-c", str(bad_leaf), "-n", LOOPBACK]),
+    ):
+        res = await check_stage(f"transport.keygen-{name}.L",
+                                upstream_command(binaries["L"], cmd_args, fixture, label="L"),
+                                "candidate-cert-created")
+        if res:
+            keygen_ok = False
+            failed = True
+    if keygen_ok:
+        l_self_args = ["-C", str(l_self.with_suffix(".crt")), "-K", str(l_self.with_suffix(".key"))]
+        baseline = True
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"transport.keygen-self-tls.{matrix}"
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix="goproxy-lcert-") as work:
+                case = proxy_chain(binaries, matrix, "tls", l_self_args, l_self_args, work)
+                result = await check_stage(stage, case, "candidate-keygen-tls-round-trip",
+                                           baseline=matrix == "UU", timeout=EXCHANGE_TIMEOUT + 8)
+            failed |= bool(result)
+            if matrix == "UU":
+                baseline = not result
+
+        vendor = scope == "vendor"
+        _, u_http_help = await upstream_command(binaries["U"], ["http", "--help"], fixture, capture=True, label="U")
+        u_has_ca = b"ca" in help_flags(u_http_help)
+        ca_file = str(l_ca.with_suffix(".crt"))
+        srv_ca_args = ["-C", str(l_srv.with_suffix(".crt")), "-K", str(l_srv.with_suffix(".key")), "--ca", ca_file]
+        cli_ca_args = ["-C", str(l_cli.with_suffix(".crt")), "-K", str(l_cli.with_suffix(".key")), "--ca", ca_file]
+        baseline = u_has_ca
+        if not u_has_ca:
+            report("transport.ca-verify.UU", "LIMIT", "upstream-ca-flag-unavailable")
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"transport.ca-verify.{matrix}"
+            if matrix == "UU" and not u_has_ca:
+                continue
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix="goproxy-ca-") as work:
+                case = proxy_chain(binaries, matrix, "tls", srv_ca_args, cli_ca_args, work)
+                result = await check_stage(stage, case, "custom-ca-mtls-verified",
+                                           baseline=matrix == "UU", timeout=EXCHANGE_TIMEOUT + 8)
+            if matrix != "UU" or vendor:
+                failed |= bool(result)
+            if matrix == "UU":
+                baseline = not result
+
+        bad_srv_args = ["-C", str(bad_leaf.with_suffix(".crt")), "-K", str(bad_leaf.with_suffix(".key")),
+                        "--ca", str(bad_ca.with_suffix(".crt"))]
+        bad_cli_args = ["-C", str(bad_leaf.with_suffix(".crt")), "-K", str(bad_leaf.with_suffix(".key")),
+                        "--ca", ca_file]
+        for name, l_flags, p_flags in (
+            ("reject-server", bad_srv_args, cli_ca_args),
+            ("reject-client", srv_ca_args, bad_cli_args),
+        ):
+            with tempfile.TemporaryDirectory(prefix="goproxy-ca-rej-") as work:
+                case = proxy_chain_expect_failure(binaries, "LL", "tls", l_flags, p_flags, work)
+                failed |= await check_stage(f"transport.ca-{name}.LL", case, "untrusted-cert-rejected",
+                                            timeout=EXCHANGE_TIMEOUT + 6)
     return int(failed)
 
 
@@ -1355,6 +1752,167 @@ async def http_jumper_without_parent(binary, work):
         raise CheckFailed("direct-request-reached-jumper")
 
 
+async def jumper_interop_http_case(binaries, matrix, scheme, work):
+    roles = {}
+    loop = asyncio.get_running_loop()
+    secret = secrets.token_hex(12)
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                sock.bind((LOOPBACK, 0))
+                sock.setblocking(False)
+                return sock
+
+            entry_guard, jump_guard, parent_guard, target = reserve(), reserve(), reserve(), reserve()
+            entry_port, jump_port, parent_port = (
+                s.getsockname()[1] for s in (entry_guard, jump_guard, parent_guard)
+            )
+            target.listen(4)
+            target_port = target.getsockname()[1]
+            parent_guard.close()
+            await spawn(roles, "parent", binaries["L"], ["http", "-p", f"{LOOPBACK}:{parent_port}", "-t", "tcp"], work)
+            jump_guard.close()
+            if scheme == "http":
+                jump_args = ["http", "-p", f"{LOOPBACK}:{jump_port}"]
+                jump_url = f"http://{LOOPBACK}:{jump_port}"
+            elif scheme == "socks5":
+                jump_args = ["socks", "-p", f"{LOOPBACK}:{jump_port}"]
+                jump_url = f"socks5://{LOOPBACK}:{jump_port}"
+            else:
+                jump_args = ["sps", "-p", f"{LOOPBACK}:{jump_port}", "-h", "aes-256-cfb", "-j", secret]
+                jump_url = f"ss://aes-256-cfb:{secret}@{LOOPBACK}:{jump_port}"
+            await spawn(roles, "jump", binaries[matrix[1]], jump_args, work)
+            entry_guard.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "http", "-t", "tcp", "-p", f"{LOOPBACK}:{entry_port}", "--always",
+                "-P", f"{LOOPBACK}:{parent_port}", "-T", "tcp", "--jumper", jump_url,
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("jump", "tcp", lambda f: f.local_port == jump_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.2,
+            )
+            reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+            try:
+                await chain_connect(reader, writer, "http", LOOPBACK, target_port)
+                message = secrets.token_bytes(REQUEST_SIZE)
+                writer.write(message)
+                await writer.drain()
+                conn, addr = await loop.sock_accept(target)
+                with conn:
+                    conn.setblocking(False)
+                    if await read_exact(conn, len(message)) != message:
+                        raise CheckFailed("jumper-target-request-mismatch")
+                    if addr[0] != LOOPBACK or Flow(True, addr[1], target_port, "01") not in owned_sockets(roles["parent"].pid, "tcp"):
+                        raise CheckFailed("jumper-origin-not-from-parent")
+                    entry_tcp = owned_sockets(roles["entry"].pid, "tcp")
+                    jump_tcp = owned_sockets(roles["jump"].pid, "tcp")
+                    parent_tcp = owned_sockets(roles["parent"].pid, "tcp")
+                    if any(f.on_loopback and f.remote_port == parent_port and f.state == "01" for f in entry_tcp):
+                        raise CheckFailed("jumper-bypassed-direct-to-parent")
+                    parent_in = {f.remote_port for f in parent_tcp if f.on_loopback and f.local_port == parent_port and f.state == "01"}
+                    if not any(f.on_loopback and f.remote_port == parent_port and f.local_port in parent_in and f.state == "01" for f in jump_tcp):
+                        raise CheckFailed("jumper-did-not-dial-parent")
+                    jump_in = {f.remote_port for f in jump_tcp if f.on_loopback and f.local_port == jump_port and f.state == "01"}
+                    if not any(f.on_loopback and f.remote_port == jump_port and f.local_port in jump_in and f.state == "01" for f in entry_tcp):
+                        raise CheckFailed("entry-did-not-dial-jumper")
+                    reply = secrets.token_bytes(REPLY_SIZE)
+                    await loop.sock_sendall(conn, reply)
+                    if await reader.readexactly(len(reply)) != reply:
+                        raise CheckFailed("jumper-entry-reply-mismatch")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    finally:
+        await finish(roles)
+
+
+async def jumper_mux_case(binaries, matrix, work):
+    """Exercise server+client --jumper through an http jumper (matrix[0]=endpoints, matrix[1]=jumper)."""
+    roles = {}
+    loop = asyncio.get_running_loop()
+    key = secrets.token_hex(12)
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                sock.bind((LOOPBACK, 0))
+                sock.setblocking(False)
+                return sock
+
+            bridge_guard, jump_guard, entry_guard, target = reserve(), reserve(), reserve(), reserve()
+            bridge_port, jump_port, entry_port = (
+                s.getsockname()[1] for s in (bridge_guard, jump_guard, entry_guard)
+            )
+            target.listen(2)
+            target_port = target.getsockname()[1]
+            bridge_guard.close()
+            await spawn(roles, "bridge", binaries["L"], ["bridge", "-t", "tcp", "-p", f"{LOOPBACK}:{bridge_port}"], work)
+            jump_guard.close()
+            await spawn(roles, "jump", binaries[matrix[1]], ["http", "-p", f"{LOOPBACK}:{jump_port}"], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("bridge", "tcp", lambda f: f.local_port == bridge_port and f.state == "0A"),
+                    ("jump", "tcp", lambda f: f.local_port == jump_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            jump_url = f"http://{LOOPBACK}:{jump_port}"
+            await spawn(roles, "client", binaries[matrix[0]], [
+                "client", "-T", "tcp", "-P", f"{LOOPBACK}:{bridge_port}", "--k", key, "--jumper", jump_url,
+            ], work)
+            entry_guard.close()
+            await spawn(roles, "server", binaries[matrix[0]], [
+                "server", "-T", "tcp", "-P", f"{LOOPBACK}:{bridge_port}", "--k", key, "--jumper", jump_url,
+                "-r", f"tcp://{LOOPBACK}:{entry_port}@{LOOPBACK}:{target_port}",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("server", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                    ("client", "tcp", lambda f: f.on_loopback and f.remote_port == jump_port and f.state == "01"),
+                ],
+                max_wait=ROUTE_HEAD_START, settle=0.8,
+            )
+            reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+            try:
+                message = secrets.token_bytes(REQUEST_SIZE)
+                writer.write(message)
+                await writer.drain()
+                conn, addr = await loop.sock_accept(target)
+                with conn:
+                    conn.setblocking(False)
+                    if await read_exact(conn, len(message)) != message:
+                        raise CheckFailed("jumper-mux-request-mismatch")
+                    if addr[0] != LOOPBACK or Flow(True, addr[1], target_port, "01") not in owned_sockets(roles["client"].pid, "tcp"):
+                        raise CheckFailed("jumper-mux-target-not-from-client")
+                    jump_tcp = owned_sockets(roles["jump"].pid, "tcp")
+                    bridge_tcp = owned_sockets(roles["bridge"].pid, "tcp")
+                    for role in ("server", "client"):
+                        role_tcp = owned_sockets(roles[role].pid, "tcp")
+                        if any(f.on_loopback and f.remote_port == bridge_port and f.state == "01" for f in role_tcp):
+                            raise CheckFailed(f"jumper-mux-{role}-bypassed-jumper")
+                    bridge_in = {f.remote_port for f in bridge_tcp if f.on_loopback and f.local_port == bridge_port and f.state == "01"}
+                    jump_to_bridge = [f for f in jump_tcp if f.on_loopback and f.remote_port == bridge_port and f.local_port in bridge_in and f.state == "01"]
+                    if len(jump_to_bridge) < 2:
+                        raise CheckFailed("jumper-mux-bridge-peers-not-from-jumper")
+                    reply = secrets.token_bytes(REPLY_SIZE)
+                    await loop.sock_sendall(conn, reply)
+                    if await reader.readexactly(len(reply)) != reply:
+                        raise CheckFailed("jumper-mux-reply-mismatch")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    finally:
+        await finish(roles)
+
+
 async def jumper_suite(binaries, work, with_udp):
     rejected = [
         ("http", "kcp"), ("http", "ssh"), ("tcp", "udp"), ("socks", "quic"), ("sps", "kcp"),
@@ -1401,6 +1959,25 @@ async def jumper_suite(binaries, work, with_udp):
         failed |= await check_stage(f"jumper.{service}.route.L", case, "unsupported-route-rejected")
     failed |= await check_stage("jumper.stream.L", jumper_stream_case(binaries["L"], work),
                                 "origin-observed-jumper-for-probe-and-payload")
+    for scheme in ("http", "socks5", "ss"):
+        baseline = True
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"jumper.interop.{scheme}.{matrix}"
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-jump-{scheme}-") as case_work:
+                res = await check_stage(stage, jumper_interop_http_case(binaries, matrix, scheme, case_work),
+                                        "entry-jumper-parent-origin-socket-chain", baseline=matrix == "UU",
+                                        timeout=EXCHANGE_TIMEOUT + 8)
+            failed |= bool(res)
+            if matrix == "UU":
+                baseline = not res
+    for matrix in ("LU", "UL"):
+        with tempfile.TemporaryDirectory(prefix="goproxy-jump-mux-") as case_work:
+            failed |= await check_stage(f"jumper.mux.{matrix}", jumper_mux_case(binaries, matrix, case_work),
+                                        "server-and-client-reached-bridge-via-jumper",
+                                        timeout=EXCHANGE_TIMEOUT + 10)
     if with_udp:
         prefix = Path(work) / "udp-jumper"
         keygen = upstream_command(binaries["L"], ["keygen", "-C", str(prefix), "-n", "127.0.0.3"], work)
@@ -1418,7 +1995,7 @@ async def jumper_suite(binaries, work, with_udp):
     return failed
 
 
-async def udp_forward_chain(binaries, matrix, work, profile):
+async def udp_forward_chain(binaries, matrix, work, profile, *, transport="tcp", cert_args=()):
     roles = {}
     try:
         with contextlib.ExitStack() as stack:
@@ -1433,13 +2010,20 @@ async def udp_forward_chain(binaries, matrix, work, profile):
             parent_addr = f"{LOOPBACK}:{parent[1]}"
             parent_guard.close()
             await spawn(roles, "parent", binaries[matrix[1]], [
-                "tcp", "-t", "tcp", "-p", parent_addr, "-T", "udp", "-P", f"{LOOPBACK}:{origin[1]}",
+                "tcp", "-t", transport, *cert_args, "-p", parent_addr, "-T", "udp", "-P", f"{LOOPBACK}:{origin[1]}",
             ], work)
             entry_guard.close()
             await spawn(roles, "entry", binaries[matrix[0]], [
-                "udp", "-p", f"{LOOPBACK}:{entry[1]}", "-T", "tcp", "-P", parent_addr,
+                "udp", "-p", f"{LOOPBACK}:{entry[1]}", "-T", transport, *cert_args, "-P", parent_addr,
             ], work)
-            await asyncio.sleep(BRIDGE_HEAD_START)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent[1] and f.state == "0A"),
+                    ("entry", "udp", lambda f: f.local_port == entry[1] and f.state == "07"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
             if any(proc.returncode is not None for proc in roles.values()):
                 raise CheckFailed("proxy-exited-before-request")
 
@@ -3149,6 +3733,54 @@ async def start_dns_entries(binary, label, roles, work, hosts, rules, servers):
     return entries
 
 
+async def dns_reverse_parent_case(binaries, proto, transport, parent_extra, dns_extra, destination, seen,
+                                  parent_checks, work):
+    """Exercise L (dns) -> U (http/socks) over tcp/tls/kcp or conncrypt+snappy."""
+    roles = {}
+    q = dns_question(f"{secrets.token_hex(8)}.reverse-{proto}-{transport}.test")
+    proofs = []
+    try:
+        with contextlib.ExitStack() as stack:
+            p_kind = socket.SOCK_DGRAM if transport == "kcp" else socket.SOCK_STREAM
+            parent_guard = stack.enter_context(socket.socket(socket.AF_INET, p_kind))
+            parent_guard.bind((LOOPBACK, 0))
+            parent_addr = parent_guard.getsockname()
+            tcp_g, udp_g = stack.enter_context(dns_listen_sockets())
+            dns_entry = udp_g.getsockname()
+            parent = f"{LOOPBACK}:{parent_addr[1]}"
+            parent_guard.close()
+            await spawn(roles, "parent", binaries["U"], [proto, "-p", parent, "-t", transport, *parent_extra], work)
+            tcp_g.close()
+            udp_g.close()
+            dest_arg = destination[0] if destination[1] == 53 else f"{destination[0]}#{destination[1]}"
+            await spawn(roles, "dns", binaries["L"], [
+                "dns", "-p", f"{dns_entry[0]}:{dns_entry[1]}", "--default", "proxy",
+                "-P", parent, "-S", proto, "-T", transport, "-q", dest_arg,
+                "--timeout", "3000", *dns_extra,
+            ], work)
+        p_proto = "udp" if transport == "kcp" else "tcp"
+        p_state = "07" if p_proto == "udp" else "0A"
+        await wait_for_sockets(
+            roles,
+            [
+                ("parent", p_proto, lambda f: f.local_port == parent_addr[1] and f.state == p_state),
+                ("dns", "udp", lambda f: f.local_port == dns_entry[1] and f.state == "07"),
+            ],
+            max_wait=BRIDGE_HEAD_START, settle=0.35 if transport == "kcp" else 0.15,
+        )
+        pid = roles["parent"].pid
+        parent_checks[q] = {"tcp": pid, "udp": pid}, proofs
+        before = seen[q, 2, "tcp"]
+        _, data = await dns_exchange(dns_entry, q, secrets.randbits(16))
+        if None in proofs:
+            raise CheckFailed("reverse-dns-parent-socket-owner-unavailable")
+        if data != socket.inet_aton("192.0.2.2") or not proofs or not all(proofs) or seen[q, 2, "tcp"] != before + 1:
+            raise CheckFailed("reverse-dns-parent-path")
+    finally:
+        parent_checks.pop(q, None)
+        await finish(roles)
+
+
 async def dns_suite(binaries, work, *, scope="vendor", http_retry_only=False):
     loop = asyncio.get_running_loop()
     seen = Counter()
@@ -3643,6 +4275,35 @@ async def dns_suite(binaries, work, *, scope="vendor", http_retry_only=False):
             failed = True
         else:
             report("dns.cache-restart", "PASS", "two-writers-and-bidirectional-release-file-interop")
+        rev_prefix = Path(work) / "dns-rev-tls"
+        rev_cert_err = await check_stage(
+            "dns.reverse-tls-cert.U",
+            upstream_command(binaries["U"], ["keygen", "-C", str(rev_prefix)], work),
+            "tls-fixture-created", baseline=True,
+        )
+        failed |= bool(rev_cert_err)
+        rev_cert = ["-C", str(rev_prefix.with_suffix(".crt")), "-K", str(rev_prefix.with_suffix(".key"))]
+        rev_key = secrets.token_hex(12)
+        for name, proto, transport, p_extra, d_extra in (
+            ("http-tcp", "http", "tcp", [], []),
+            ("http-tls", "http", "tls", rev_cert, rev_cert),
+            ("http-kcp", "http", "kcp", [], []),
+            ("socks-tcp", "socks", "tcp", [], []),
+            ("socks-crypt-comp", "socks", "tcp", ["-z", rev_key, "-m"], ["-Z", rev_key, "-M"]),
+        ):
+            stage = f"dns.reverse-{name}.LU"
+            if transport == "tls" and rev_cert_err:
+                report(stage, "BLOCKED", "tls-fixture-unavailable")
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-dns-rev-{name}-") as rev_work:
+                res = await check_stage(
+                    stage,
+                    dns_reverse_parent_case(binaries, proto, transport, p_extra, d_extra, servers[1],
+                                            seen, parent_checks, rev_work),
+                    "candidate-dns-resolved-via-upstream-parent",
+                    timeout=EXCHANGE_TIMEOUT + 6,
+                )
+            failed |= bool(res)
     # With the fixture gone the candidate now owns that address itself.
     roles = {}
     try:
@@ -3934,6 +4595,751 @@ async def sps_sni(candidate, work):
     await checked_cli_callbacks(exercise)
 
 
+async def sps_socks_udp_roundtrip(entry_port, origin, expected_owner_pid):
+    loop = asyncio.get_running_loop()
+    origin_port = origin.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_client:
+        udp_client.bind((LOOPBACK, 0))
+        udp_client.setblocking(False)
+        reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+        try:
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            try:
+                async with asyncio.timeout(5):
+                    greet = await reader.readexactly(2)
+            except TimeoutError as exc:
+                raise CheckFailed("sps-udp-socks-greeting-timeout") from exc
+            if greet != b"\x05\x00":
+                raise CheckFailed("sps-udp-socks-greeting")
+            caddr = socket.inet_aton(LOOPBACK) + struct.pack("!H", udp_client.getsockname()[1])
+            writer.write(b"\x05\x03\x00\x01" + caddr)
+            await writer.drain()
+            try:
+                async with asyncio.timeout(5):
+                    head = await reader.readexactly(4)
+                    if head not in (b"\x05\x00\x00\x01", b"\x05\x00\x00\x04"):
+                        raise CheckFailed("sps-udp-associate-reply")
+                    relay_ip = await reader.readexactly(4 if head[3] == 1 else 16)
+                    relay_port = int.from_bytes(await reader.readexactly(2), "big")
+            except TimeoutError as exc:
+                raise CheckFailed("sps-udp-associate-timeout") from exc
+            if any(relay_ip) and relay_ip not in (socket.inet_aton(LOOPBACK), b"\x00" * 10 + b"\xff\xff" + socket.inet_aton(LOOPBACK)):
+                raise CheckFailed("sps-udp-relay-address")
+            relay = (LOOPBACK, relay_port)
+            addr = b"\x01" + socket.inet_aton(LOOPBACK) + struct.pack("!H", origin_port)
+            request, reply = secrets.token_bytes(89), secrets.token_bytes(131)
+            await loop.sock_sendto(udp_client, b"\x00\x00\x00" + addr + request, relay)
+            try:
+                async with asyncio.timeout(6):
+                    body, peer = await loop.sock_recvfrom(origin, 65535)
+            except TimeoutError as exc:
+                raise CheckFailed("sps-udp-origin-timeout") from exc
+            if body != request:
+                raise CheckFailed("sps-udp-origin-payload")
+            if peer[0] != LOOPBACK or not any(
+                f.local_port == peer[1] and f.remote_port in (origin_port, 0)
+                for f in owned_sockets(expected_owner_pid, "udp")
+            ):
+                raise CheckFailed("sps-udp-origin-owner")
+            await loop.sock_sendto(origin, reply, peer)
+            try:
+                async with asyncio.timeout(6):
+                    resp, sender = await loop.sock_recvfrom(udp_client, 65535)
+            except TimeoutError as exc:
+                raise CheckFailed("sps-udp-client-reply-timeout") from exc
+            if sender != relay or resp != b"\x00\x00\x00" + addr + reply:
+                raise CheckFailed("sps-udp-client-reply")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def sps_ss_tcp_case(binaries, matrix, method, work):
+    roles = {}
+    key = secrets.token_hex(12)
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                s.bind((LOOPBACK, 0))
+                s.setblocking(False)
+                return s
+
+            parent_g, entry_g, target = reserve(), reserve(), reserve()
+            parent_port, entry_port = parent_g.getsockname()[1], entry_g.getsockname()[1]
+            target.listen(4)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_g.close()
+            await spawn(roles, "parent", binaries[matrix[1]], [
+                "sps", "-p", parent, "-t", "tcp", "-h", method, "-j", key,
+            ], work)
+            entry_g.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "-t", "tcp", "-T", "tcp",
+                "-S", "ss", "-P", parent, "-H", method, "-J", key,
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            await chain_exchange(roles, "http", entry_port, target, "parent", False)
+            await chain_exchange(roles, "socks", entry_port, target, "parent", False)
+    finally:
+        await finish(roles)
+
+
+async def sps_ss_udp_case(binaries, matrix, method, work):
+    """Exercise L SS UDP client (--jumper ss://) -> L/U SPS --ssudp listener."""
+    roles = {}
+    key = secrets.token_hex(12)
+    try:
+        with contextlib.ExitStack() as stack:
+            parent_tcp_g, parent_udp_g = stack.enter_context(dns_listen_sockets())
+            parent_port = parent_udp_g.getsockname()[1]
+            entry_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            entry_g.bind((LOOPBACK, 0))
+            entry_port = entry_g.getsockname()[1]
+            origin = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            origin.bind((LOOPBACK, 0))
+            origin.setblocking(False)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_tcp_g.close()
+            parent_udp_g.close()
+            await spawn(roles, "parent", binaries[matrix[1]], [
+                "sps", "-p", parent, "-t", "tcp", "--ssudp", "-h", method, "-j", key,
+            ], work)
+            entry_g.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "--udp", "--udp-port", "0",
+                "--jumper", f"ss://{method}:{key}@{parent}",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "udp", lambda f: f.local_port == parent_port and f.state == "07"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.2,
+            )
+            await sps_socks_udp_roundtrip(entry_port, origin, roles["parent"].pid)
+    finally:
+        await finish(roles)
+
+
+async def sps_socks_chain_case(binaries, matrix, parent_service, work):
+    roles = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            parent_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            parent_g.bind((LOOPBACK, 0))
+            parent_port = parent_g.getsockname()[1]
+            entry_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            entry_g.bind((LOOPBACK, 0))
+            entry_port = entry_g.getsockname()[1]
+            tcp_target = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            tcp_target.bind((LOOPBACK, 0))
+            tcp_target.listen(4)
+            tcp_target.setblocking(False)
+            udp_target = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            udp_target.bind((LOOPBACK, 0))
+            udp_target.setblocking(False)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_g.close()
+            parent_args = [parent_service, "-p", parent, "--udp"]
+            if parent_service == "sps":
+                parent_args.extend(["--udp-port", "0"])
+            await spawn(roles, "parent", binaries[matrix[1]], parent_args, work)
+            entry_g.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "-S", "socks", "-P", parent,
+                "--udp", "--udp-port", "0",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.2,
+            )
+            try:
+                async with asyncio.timeout(8):
+                    await chain_exchange(roles, "http", entry_port, tcp_target, "parent", False)
+            except TimeoutError as exc:
+                raise CheckFailed("sps-socks-chain-tcp-timeout") from exc
+            await sps_socks_udp_roundtrip(entry_port, udp_target, roles["parent"].pid)
+    finally:
+        await finish(roles)
+
+
+async def sps_http_chain_case(binaries, matrix, parent_service, work):
+    roles = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            parent_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            parent_g.bind((LOOPBACK, 0))
+            parent_port = parent_g.getsockname()[1]
+            entry_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            entry_g.bind((LOOPBACK, 0))
+            entry_port = entry_g.getsockname()[1]
+            target = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            target.bind((LOOPBACK, 0))
+            target.listen(4)
+            target.setblocking(False)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_g.close()
+            await spawn(roles, "parent", binaries[matrix[1]], [parent_service, "-p", parent], work)
+            entry_g.close()
+            await spawn(roles, "entry", binaries[matrix[0]], [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "-S", "http", "-P", parent,
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            await chain_exchange(roles, "socks", entry_port, target, "parent", False)
+            await chain_exchange(roles, "http", entry_port, target, "parent", False)
+    finally:
+        await finish(roles)
+
+
+async def sps_cascade_auth_case(binaries, entry_label, parent_service, work):
+    """Verify U/L (sps) -A user:pass -> L (http/socks/sps) -a user:pass accepts valid and rejects wrong pass."""
+    roles = {}
+    secret = secrets.token_hex(10)
+    cred = f"cascade:{secret}"
+    parent_type = "socks" if parent_service == "socks" else "http"
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                s.bind((LOOPBACK, 0))
+                s.setblocking(False)
+                return s
+
+            parent_g, ok_g, bad_g, target = reserve(), reserve(), reserve(), reserve()
+            parent_port, ok_port, bad_port = (
+                s.getsockname()[1] for s in (parent_g, ok_g, bad_g)
+            )
+            target.listen(4)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_g.close()
+            await spawn(roles, "parent", binaries["L"], [parent_service, "-p", parent, "-a", cred], work)
+            ok_g.close()
+            await spawn(roles, "entry-ok", binaries[entry_label], [
+                "sps", "-p", f"{LOOPBACK}:{ok_port}", "-S", parent_type, "-P", parent, "-A", cred,
+            ], work)
+            bad_g.close()
+            await spawn(roles, "entry-bad", binaries[entry_label], [
+                "sps", "-p", f"{LOOPBACK}:{bad_port}", "-S", parent_type, "-P", parent, "-A", cred + "x",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry-ok", "tcp", lambda f: f.local_port == ok_port and f.state == "0A"),
+                    ("entry-bad", "tcp", lambda f: f.local_port == bad_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            await chain_exchange(roles, "http", ok_port, target, "parent", False)
+            try:
+                async with asyncio.timeout(4):
+                    await chain_exchange(roles, "http", bad_port, target, "parent", False)
+            except (CheckFailed, OSError, EOFError, TimeoutError, asyncio.LimitOverrunError):
+                return
+            raise CheckFailed("wrong-cascade-auth-accepted")
+    finally:
+        await finish(roles)
+
+
+async def sps_geosite_hosts_case(candidate, work):
+    """Verify standalone --geosite (without --geo-country) and --hosts routing on L sps."""
+    roles = {}
+    geosite_file = Path(work) / "geosite.txt"
+    geosite_file.write_text("domain:proxied.geo.invalid\n", encoding="ascii")
+    hosts_spec = f"{LOOPBACK}@proxied.geo.invalid,{LOOPBACK}@direct.geo.invalid"
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                s.bind((LOOPBACK, 0))
+                s.setblocking(False)
+                return s
+
+            parent_g, entry_g, target = reserve(), reserve(), reserve()
+            parent_port, entry_port = parent_g.getsockname()[1], entry_g.getsockname()[1]
+            target.listen(4)
+            parent = f"{LOOPBACK}:{parent_port}"
+            parent_g.close()
+            await spawn(roles, "parent", candidate, [
+                "http", "-p", parent, "--hosts", hosts_spec,
+            ], work)
+            entry_g.close()
+            await spawn(roles, "entry", candidate, [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "-S", "http", "-P", parent,
+                "--geosite", str(geosite_file), "--hosts", hosts_spec,
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("entry", "tcp", lambda f: f.local_port == entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+            await chain_exchange(roles, "http", entry_port, target, "parent", False,
+                                 target_host="proxied.geo.invalid")
+            await chain_exchange(roles, "http", entry_port, target, "entry", False,
+                                 target_host="direct.geo.invalid")
+    finally:
+        await finish(roles)
+
+
+async def sps_access_filter_case(candidate, work):
+    """Verify --only, --stop exact vs wildcard bare-domain matching, and --stop-port on L sps."""
+    roles = {}
+    hosts_spec = (
+        f"{LOOPBACK}@exact.access.invalid,"
+        f"{LOOPBACK}@sub.exact.access.invalid,"
+        f"{LOOPBACK}@sub.wild.access.invalid"
+    )
+    try:
+        with contextlib.ExitStack() as stack:
+            def reserve():
+                s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                s.bind((LOOPBACK, 0))
+                s.setblocking(False)
+                return s
+
+            only_g, stop_g, ok_target, blocked_target = reserve(), reserve(), reserve(), reserve()
+            only_port, stop_port = only_g.getsockname()[1], stop_g.getsockname()[1]
+            ok_target.listen(8)
+            blocked_target.listen(4)
+            blocked_port = blocked_target.getsockname()[1]
+            only_g.close()
+            await spawn(roles, "only", candidate, [
+                "sps", "-p", f"{LOOPBACK}:{only_port}", "--hosts", hosts_spec,
+                "--only", "str://exact.access.invalid,*.wild.access.invalid",
+            ], work)
+            stop_g.close()
+            await spawn(roles, "stop", candidate, [
+                "sps", "-p", f"{LOOPBACK}:{stop_port}", "--hosts", hosts_spec,
+                "--stop", "str://exact.access.invalid,*.wild.access.invalid",
+                "--stop-port", f"str://{blocked_port}",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("only", "tcp", lambda f: f.local_port == only_port and f.state == "0A"),
+                    ("stop", "tcp", lambda f: f.local_port == stop_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+
+            async def expect_denied(port, host, target, criterion):
+                loop = asyncio.get_running_loop()
+                origin_reached = asyncio.Event()
+
+                async def watch_target():
+                    try:
+                        conn, _ = await loop.sock_accept(target)
+                        origin_reached.set()
+                        conn.close()
+                    except asyncio.CancelledError:
+                        return
+
+                watcher = asyncio.create_task(watch_target())
+                try:
+                    addr = f"{host}:{target.getsockname()[1]}"
+                    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+                    try:
+                        writer.write(f"CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n".encode("ascii"))
+                        await writer.drain()
+                        async with asyncio.timeout(4):
+                            line = await reader.readline()
+                        if line.startswith(b"HTTP/1.1 200") or line.startswith(b"HTTP/1.0 200"):
+                            raise CheckFailed(criterion)
+                        if line and not (line.startswith(b"HTTP/1.1 ") or line.startswith(b"HTTP/1.0 ")):
+                            raise CheckFailed("unexpected-access-filter-response")
+                    finally:
+                        writer.close()
+                        with contextlib.suppress(OSError):
+                            await writer.wait_closed()
+                    if origin_reached.is_set():
+                        raise CheckFailed(criterion)
+                    for role, proc in roles.items():
+                        if proc.returncode is not None:
+                            raise CheckFailed(f"{role}-exited-during-access-denial")
+                finally:
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+
+            await chain_exchange(roles, "http", only_port, ok_target, "only", False, target_host="exact.access.invalid")
+            await chain_exchange(roles, "http", only_port, ok_target, "only", False, target_host="sub.wild.access.invalid")
+            # Control check: prove blocked_target itself is reachable when port is not in --stop-port.
+            await chain_exchange(roles, "http", only_port, blocked_target, "only", False, target_host="exact.access.invalid")
+            await expect_denied(only_port, "sub.exact.access.invalid", ok_target, "only-bare-domain-matched-subdomain")
+
+            await chain_exchange(roles, "http", stop_port, ok_target, "stop", False, target_host="sub.exact.access.invalid")
+            await expect_denied(stop_port, "exact.access.invalid", ok_target, "stop-exact-domain-allowed")
+            await expect_denied(stop_port, "sub.wild.access.invalid", ok_target, "stop-wildcard-domain-allowed")
+            await expect_denied(stop_port, "sub.exact.access.invalid", blocked_target, "stop-port-allowed")
+    finally:
+        await finish(roles)
+
+
+async def sps_auth_combined_case(candidate, work):
+    """Verify -F (auth-file) and -a (static auth) work together on L sps."""
+    roles = {}
+    file_secret = secrets.token_hex(8)
+    static_secret = secrets.token_hex(8)
+    auth_file = Path(work) / "users.auth"
+    auth_file.write_text(f"fileuser:{file_secret}:0:0:\n", encoding="ascii")
+    try:
+        with contextlib.ExitStack() as stack:
+            entry_g = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            entry_g.bind((LOOPBACK, 0))
+            entry_port = entry_g.getsockname()[1]
+            target = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            target.bind((LOOPBACK, 0))
+            target.listen(8)
+            target.setblocking(False)
+            target_port = target.getsockname()[1]
+            entry_g.close()
+            await spawn(roles, "sps", candidate, [
+                "sps", "-p", f"{LOOPBACK}:{entry_port}", "-F", str(auth_file), "-a", f"staticuser:{static_secret}",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [("sps", "tcp", lambda f: f.local_port == entry_port and f.state == "0A")],
+                max_wait=BRIDGE_HEAD_START, settle=0.15,
+            )
+
+            async def attempt(user, pw, expect_ok):
+                loop = asyncio.get_running_loop()
+                reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+                try:
+                    token = base64.b64encode(f"{user}:{pw}".encode("ascii")).decode("ascii")
+                    req = (
+                        f"CONNECT {LOOPBACK}:{target_port} HTTP/1.1\r\n"
+                        f"Host: {LOOPBACK}:{target_port}\r\n"
+                        f"Proxy-Authorization: Basic {token}\r\n\r\n"
+                    ).encode("ascii")
+                    writer.write(req)
+                    await writer.drain()
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    ok = bool(re.match(rb"HTTP/1\.[01] 200\b", head))
+                    if ok != expect_ok:
+                        raise CheckFailed("combined-auth-unexpected-status")
+                    if expect_ok:
+                        payload = secrets.token_bytes(64)
+                        reply = secrets.token_bytes(64)
+                        writer.write(payload)
+                        await writer.drain()
+                        conn, _ = await loop.sock_accept(target)
+                        with conn:
+                            conn.setblocking(False)
+                            if await read_exact(conn, len(payload)) != payload:
+                                raise CheckFailed("combined-auth-payload")
+                            await loop.sock_sendall(conn, reply)
+                        if await reader.readexactly(len(reply)) != reply:
+                            raise CheckFailed("combined-auth-reply")
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            await attempt("fileuser", file_secret, True)
+            await attempt("staticuser", static_secret, True)
+            await attempt("fileuser", file_secret + "x", False)
+            await attempt("staticuser", static_secret + "x", False)
+    finally:
+        await finish(roles)
+
+
+async def sps_luminati_rejection_case(candidate, work):
+    """Verify luminati=true / --luminati returns an explicit unsupported error on http, socks, and sps."""
+    with socket.socket() as guard:
+        guard.bind((LOOPBACK, 0))
+        local = f"{LOOPBACK}:{guard.getsockname()[1]}"
+    for args in (
+        ["http", "-p", local, "-T", "tcp", "-P", "http://127.0.0.1:1?luminati=true"],
+        ["socks", "-p", local, "-T", "tcp", "-P", "http://127.0.0.1:1?luminati=true"],
+        ["sps", "-p", local, "-T", "tcp", "-P", "http://127.0.0.1:1?luminati=true"],
+        ["sps", "-p", local, "--luminati"],
+    ):
+        code, diag = await upstream_command(candidate, args, work, capture=True, check=False, label="L")
+        lower = diag.lower()
+        if code != 1 or b"luminati" not in lower or b"unsupported" not in lower:
+            raise CheckFailed(f"luminati-not-rejected-{args[0]}")
+
+
+async def sps_proxy_host_header_case(binary, work):
+    """Verify sps -S http sends Proxy-Host by default and omits it with --disable-proxy-host."""
+    observed = []
+    token = secrets.token_bytes(48)
+
+    async def mock_parent(reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            headers = {}
+            for line in head.split(b"\r\n")[1:]:
+                if b":" in line:
+                    k, _, v = line.partition(b":")
+                    headers[k.strip().lower()] = v.strip()
+            observed.append(headers)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(token)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + token
+            )
+            await writer.drain()
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(mock_parent, LOOPBACK, 0) as parent_srv:
+        parent_port = parent_srv.sockets[0].getsockname()[1]
+        for extra, expect_header in (([], True), (["--disable-proxy-host"], False)):
+            roles = {}
+            try:
+                with socket.socket() as guard:
+                    guard.bind((LOOPBACK, 0))
+                    entry_port = guard.getsockname()[1]
+                await spawn(roles, "sps", binary, [
+                    "sps", "-p", f"{LOOPBACK}:{entry_port}", "-S", "http",
+                    "-P", f"{LOOPBACK}:{parent_port}", *extra,
+                ], work)
+                await wait_for_sockets(
+                    roles,
+                    [("sps", "tcp", lambda f, p=entry_port: f.local_port == p and f.state == "0A")],
+                    max_wait=BRIDGE_HEAD_START, settle=0.15,
+                )
+                before_len = len(observed)
+                reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+                try:
+                    writer.write(
+                        b"GET http://example.test/check HTTP/1.1\r\n"
+                        b"Host: example.test\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    if not re.match(rb"HTTP/1\.[01] 200\b", head):
+                        raise CheckFailed("proxy-host-status")
+                    if await reader.readexactly(len(token)) != token:
+                        raise CheckFailed("proxy-host-body")
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                if len(observed) != before_len + 1:
+                    raise CheckFailed("proxy-host-parent-not-hit")
+                hdrs = observed[-1]
+                if expect_header:
+                    if hdrs.get(b"proxy-host") != b"example.test":
+                        raise CheckFailed("proxy-host-missing-by-default")
+                elif b"proxy-host" in hdrs:
+                    raise CheckFailed("proxy-host-sent-when-disabled")
+            finally:
+                await finish(roles)
+
+
+async def sps_udp_port_cache_and_rules_case(binaries, work):
+    """Verify --udp-port-cache, --udp-key-rule validation, and --ssudp-addr separation."""
+    roles = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            origin = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            origin.bind((LOOPBACK, 0))
+            origin.setblocking(False)
+
+            with socket.socket() as pg:
+                pg.bind((LOOPBACK, 0))
+                parent_port = pg.getsockname()[1]
+            with socket.socket() as e1g:
+                e1g.bind((LOOPBACK, 0))
+                s5_entry_port = e1g.getsockname()[1]
+            with socket.socket() as e2g:
+                e2g.bind((LOOPBACK, 0))
+                sps_entry_port = e2g.getsockname()[1]
+
+            await spawn(roles, "parent", binaries["U"], [
+                "socks", "-p", f"{LOOPBACK}:{parent_port}", "--udp",
+            ], work)
+            await spawn(roles, "s5_entry", binaries["L"], [
+                "socks", "-p", f"{LOOPBACK}:{s5_entry_port}", "-P", f"{LOOPBACK}:{parent_port}",
+                "--always", "--udp", "--udp-port-cache", "--udp-key-rule", "src-local",
+            ], work)
+            await spawn(roles, "sps_entry", binaries["L"], [
+                "sps", "-p", f"{LOOPBACK}:{sps_entry_port}", "-S", "socks",
+                "-P", f"{LOOPBACK}:{parent_port}", "--udp", "--udp-port", "0",
+                "--udp-port-cache", "--udp-key-rule", "src",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("parent", "tcp", lambda f: f.local_port == parent_port and f.state == "0A"),
+                    ("s5_entry", "tcp", lambda f: f.local_port == s5_entry_port and f.state == "0A"),
+                    ("sps_entry", "tcp", lambda f: f.local_port == sps_entry_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START + 2, settle=0.2,
+            )
+            for _ in range(2):
+                await sps_socks_udp_roundtrip(s5_entry_port, origin, roles["parent"].pid)
+            for _ in range(2):
+                await sps_socks_udp_roundtrip(sps_entry_port, origin, roles["parent"].pid)
+
+            for svc in ("socks", "sps"):
+                code, _ = await upstream_command(
+                    binaries["L"],
+                    [svc, "-p", f"{LOOPBACK}:0", "--udp", "--udp-key-rule", "bogus"],
+                    work, capture=True, check=False, label="L",
+                )
+                if code == 0:
+                    raise CheckFailed(f"invalid-udp-key-rule-accepted-{svc}")
+
+            # Verify --ssudp --ssudp-addr binds SS UDP on a separate custom UDP port.
+            with socket.socket() as tg:
+                tg.bind((LOOPBACK, 0))
+                ss_tcp_port = tg.getsockname()[1]
+            ss_udp_port = ss_tcp_port
+            for _ in range(16):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ug:
+                    ug.bind((LOOPBACK, 0))
+                    cand = ug.getsockname()[1]
+                if cand != ss_tcp_port:
+                    ss_udp_port = cand
+                    break
+            if ss_udp_port == ss_tcp_port:
+                raise CheckFailed("ssudp-distinct-port-unavailable")
+            with socket.socket() as dg:
+                dg.bind((LOOPBACK, 0))
+                drv_port = dg.getsockname()[1]
+            ss_key = secrets.token_hex(10)
+            await spawn(roles, "ssudp_srv", binaries["L"], [
+                "sps", "-p", f"{LOOPBACK}:{ss_tcp_port}", "-t", "tcp",
+                "--ssudp", "--ssudp-addr", f"{LOOPBACK}:{ss_udp_port}",
+                "-h", "aes-256-gcm", "-j", ss_key,
+            ], work)
+            await spawn(roles, "ssudp_drv", binaries["L"], [
+                "sps", "-p", f"{LOOPBACK}:{drv_port}", "--udp", "--udp-port", "0",
+                "--jumper", f"ss://aes-256-gcm:{ss_key}@{LOOPBACK}:{ss_udp_port}",
+            ], work)
+            await wait_for_sockets(
+                roles,
+                [
+                    ("ssudp_srv", "tcp", lambda f: f.local_port == ss_tcp_port and f.state == "0A"),
+                    ("ssudp_srv", "udp", lambda f: f.local_port == ss_udp_port and f.state == "07"),
+                    ("ssudp_drv", "tcp", lambda f: f.local_port == drv_port and f.state == "0A"),
+                ],
+                max_wait=BRIDGE_HEAD_START + 2, settle=0.2,
+            )
+            if Flow(True, ss_tcp_port, 0, "07") in owned_sockets(roles["ssudp_srv"].pid, "udp"):
+                raise CheckFailed("ssudp-bound-tcp-port-instead-of-ssudp-addr")
+            await sps_socks_udp_roundtrip(drv_port, origin, roles["ssudp_srv"].pid)
+    finally:
+        await finish(roles)
+
+
+async def sps_ipv6_fixed_udp_port_case(candidate, work):
+    """Test L socks -p [::1]:<p> --udp-port <up> exchanging UDP over ::1 (skip if ::1 unavailable)."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6, \
+             socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as u6:
+            s6.bind(("::1", 0))
+            tcp_port = s6.getsockname()[1]
+            u6.bind(("::1", 0))
+            udp_port = u6.getsockname()[1]
+    except OSError:
+        return False
+
+    loop = asyncio.get_running_loop()
+    roles = {}
+    try:
+        with contextlib.ExitStack() as stack:
+            origin = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
+            origin.bind(("::1", 0))
+            origin.setblocking(False)
+            origin_port = origin.getsockname()[1]
+
+            udp_client = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
+            udp_client.bind(("::1", 0))
+            udp_client.setblocking(False)
+            client_port = udp_client.getsockname()[1]
+
+            await spawn(roles, "socks6", candidate, [
+                "socks", "-p", f"[::1]:{tcp_port}", "--udp-port", str(udp_port),
+            ], work)
+            deadline = loop.time() + BRIDGE_HEAD_START + 2
+            while True:
+                if roles["socks6"].returncode is not None:
+                    raise CheckFailed("ipv6-socks-exited-before-ready")
+                pid = roles["socks6"].pid
+                tcp_ready = any(
+                    f.local_port == tcp_port and f.state == "0A"
+                    for f in owned_sockets(pid, "tcp", local_host="::1")
+                )
+                udp_ready = any(
+                    f.local_port == udp_port and f.state == "07"
+                    for f in owned_sockets(pid, "udp", local_host="::1")
+                )
+                if tcp_ready and udp_ready:
+                    await asyncio.sleep(0.15)
+                    break
+                if loop.time() >= deadline:
+                    raise CheckFailed("ipv6-socks-readiness-timeout")
+                await asyncio.sleep(0.05)
+
+            reader, writer = await asyncio.open_connection("::1", tcp_port)
+            try:
+                writer.write(b"\x05\x01\x00")
+                await writer.drain()
+                if await reader.readexactly(2) != b"\x05\x00":
+                    raise CheckFailed("ipv6-socks-greeting")
+                caddr = socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", client_port)
+                writer.write(b"\x05\x03\x00\x04" + caddr)
+                await writer.drain()
+                head = await reader.readexactly(4)
+                if head != b"\x05\x00\x00\x04":
+                    raise CheckFailed("ipv6-socks-udp-associate-reply")
+                relay_ip = await reader.readexactly(16)
+                relay_port = int.from_bytes(await reader.readexactly(2), "big")
+                if relay_port != udp_port:
+                    raise CheckFailed("ipv6-socks-fixed-udp-port-mismatch")
+                if relay_ip not in (socket.inet_pton(socket.AF_INET6, "::1"), b"\x00" * 16):
+                    raise CheckFailed("ipv6-socks-relay-address")
+
+                hdr = b"\x00\x00\x00\x04" + socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", origin_port)
+                request, reply = secrets.token_bytes(73), secrets.token_bytes(89)
+                await loop.sock_sendto(udp_client, hdr + request, ("::1", udp_port))
+                async with asyncio.timeout(6):
+                    body, peer = await loop.sock_recvfrom(origin, 65535)
+                if body != request or peer[0] != "::1":
+                    raise CheckFailed("ipv6-socks-origin-payload")
+                await loop.sock_sendto(origin, reply, peer)
+                async with asyncio.timeout(6):
+                    resp, sender = await loop.sock_recvfrom(udp_client, 65535)
+                if sender[0] != "::1" or sender[1] != udp_port or resp != hdr + reply:
+                    raise CheckFailed("ipv6-socks-client-reply")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        return True
+    finally:
+        await finish(roles)
+
+
 async def sps_suite(binaries, work):
     failed = False
     for variant, binary in binaries.items():
@@ -3949,6 +5355,107 @@ async def sps_suite(binaries, work):
     async with asyncio.timeout(15):
         await sps_sni(binaries["L"], work)
     report("sps.sni.L", "PASS", "verified-origin-certificate-and-traffic-fields")
+
+    for method in ("aes-256-cfb", "aes-256-gcm", "chacha20-ietf-poly1305"):
+        baseline = True
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"sps.ss-tcp-{method}.{matrix}"
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-ss-tcp-{method}-") as case_work:
+                res = await check_stage(stage, sps_ss_tcp_case(binaries, matrix, method, case_work),
+                                        "ss-tcp-http-and-socks-round-trip", baseline=matrix == "UU",
+                                        timeout=EXCHANGE_TIMEOUT + 6)
+            failed |= bool(res)
+            if matrix == "UU":
+                baseline = not res
+        for matrix in ("LL", "LU"):
+            stage = f"sps.ss-udp-{method}.{matrix}"
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-ss-udp-{method}-") as case_work:
+                failed |= await check_stage(stage, sps_ss_udp_case(binaries, matrix, method, case_work),
+                                            "ss-udp-origin-owner-and-reply", timeout=EXCHANGE_TIMEOUT + 6)
+
+    for parent_service in ("socks", "sps"):
+        baseline = True
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"sps.to-{parent_service}-socks.{matrix}"
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-sps-s5-{parent_service}-") as case_work:
+                res = await check_stage(stage, sps_socks_chain_case(binaries, matrix, parent_service, case_work),
+                                        "sps-socks-tcp-and-udp-round-trip", baseline=matrix == "UU",
+                                        timeout=EXCHANGE_TIMEOUT + 6)
+            failed |= bool(res)
+            if matrix == "UU":
+                baseline = not res
+
+    for parent_service in ("http", "sps"):
+        baseline = True
+        for matrix in ("UU", "LL", "LU", "UL"):
+            stage = f"sps.to-{parent_service}-http.{matrix}"
+            if not baseline and matrix != "LL":
+                report(stage, "BLOCKED", "upstream-baseline")
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-sps-http-{parent_service}-") as case_work:
+                res = await check_stage(stage, sps_http_chain_case(binaries, matrix, parent_service, case_work),
+                                        "sps-http-and-socks-conversion-round-trip", baseline=matrix == "UU",
+                                        timeout=EXCHANGE_TIMEOUT + 6)
+            failed |= bool(res)
+            if matrix == "UU":
+                baseline = not res
+
+    for parent_service in ("http", "socks", "sps"):
+        for entry_label in ("U", "L"):
+            stage = f"sps.cascade-auth-{parent_service}.{entry_label}L"
+            with tempfile.TemporaryDirectory(prefix=f"goproxy-sps-auth-{parent_service}-") as case_work:
+                failed |= await check_stage(
+                    stage, sps_cascade_auth_case(binaries, entry_label, parent_service, case_work),
+                    "valid-parent-auth-accepted-and-wrong-rejected", timeout=EXCHANGE_TIMEOUT + 6,
+                )
+
+    for name, fn, criterion in (
+        ("geosite-hosts", sps_geosite_hosts_case, "standalone-geosite-and-hosts-routing"),
+        ("access-filter", sps_access_filter_case, "exact-vs-wildcard-only-stop-and-stop-port"),
+        ("auth-combined", sps_auth_combined_case, "auth-file-and-static-auth-combined"),
+        ("luminati-reject", sps_luminati_rejection_case, "luminati-explicitly-rejected-on-http-socks-sps"),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"goproxy-sps-{name}-") as case_work:
+            failed |= await check_stage(f"sps.{name}.L", fn(binaries["L"], case_work),
+                                        criterion, timeout=EXCHANGE_TIMEOUT + 6)
+
+    for variant in ("U", "L"):
+        with tempfile.TemporaryDirectory(prefix=f"goproxy-sps-phost-{variant}-") as case_work:
+            failed |= await check_stage(
+                f"sps.proxy-host-header.{variant}",
+                sps_proxy_host_header_case(binaries[variant], case_work),
+                "proxy-host-default-sent-and-disabled-omitted",
+                baseline=variant == "U",
+                timeout=EXCHANGE_TIMEOUT + 8,
+            )
+
+    with tempfile.TemporaryDirectory(prefix="goproxy-sps-udpcache-") as case_work:
+        failed |= await check_stage(
+            "sps.udp-port-cache-and-rules.L",
+            sps_udp_port_cache_and_rules_case(binaries, case_work),
+            "udp-port-cache-key-rules-and-ssudp-addr",
+            timeout=EXCHANGE_TIMEOUT + 12,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="goproxy-sps-ipv6udp-") as case_work:
+        try:
+            async with asyncio.timeout(EXCHANGE_TIMEOUT + 6):
+                ran_v6 = await sps_ipv6_fixed_udp_port_case(binaries["L"], case_work)
+        except (CheckFailed, OSError, EOFError, TimeoutError, asyncio.IncompleteReadError) as exc:
+            reason = str(exc) if isinstance(exc, CheckFailed) else "ipv6-udp-exchange-incomplete"
+            report("sps.ipv6-fixed-udp-port.L", "FAIL", reason)
+            failed = True
+        else:
+            if ran_v6:
+                report("sps.ipv6-fixed-udp-port.L", "PASS", "ipv6-fixed-udp-port-round-trip")
+            else:
+                report("sps.ipv6-fixed-udp-port.L", "INFO", "ipv6-loopback-unavailable-skipped")
     return int(failed)
 
 
@@ -4037,9 +5544,11 @@ async def tcp_logging_case(candidate, work, name, flags):
                 raise CheckFailed("log-timestamp-or-caller")
 
 
-async def lifecycle_suite(candidate, work):
+async def lifecycle_suite(binaries, work):
+    candidate = binaries["L"]
     challenge = secrets.token_bytes(91)
     reply = secrets.token_bytes(73)
+    failed = False
 
     async def origin(reader, writer):
         try:
@@ -4155,13 +5664,445 @@ async def lifecycle_suite(candidate, work):
             async with asyncio.timeout(4):
                 if await roles["sender"].wait() != 0 or await idle.read(1):
                     raise CheckFailed("p2p-stop-with-open-stream")
+            del roles["sender"]
+            await finish({"receiver": roles.pop("receiver")})
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reuse:
                 reuse.bind((LOOPBACK, a))
             report("lifecycle.p2p", "PASS", "stun-data-shutdown-and-udp-release")
         finally:
             responder.cancel()
             await asyncio.gather(responder, return_exceptions=True)
-    return 0
+
+        # @configfile with nested include
+        with socket.socket() as cfg_guard:
+            cfg_guard.bind((LOOPBACK, 0))
+            cfg_port = cfg_guard.getsockname()[1]
+        cfg_dir = Path(work) / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "inner.conf").write_text("# nested include\n-T tcp\n", encoding="ascii")
+        outer_conf = cfg_dir / "outer.conf"
+        outer_conf.write_text(f"tcp\n-p {LOOPBACK}:{cfg_port}\n@inner.conf\n-P {target}\n", encoding="ascii")
+        await spawn(roles, "cfg", candidate, [f"@{outer_conf}"], work, capture=True)
+        if await listener_port(roles["cfg"]) != cfg_port:
+            raise CheckFailed("configfile-listen-port")
+        await exchange(cfg_port)
+        roles["cfg"].terminate()
+        async with asyncio.timeout(4):
+            if await roles["cfg"].wait() != 0:
+                raise CheckFailed("configfile-shutdown")
+        del roles["cfg"]
+        report("lifecycle.configfile.L", "PASS", "nested-config-include-forward-and-clean-exit")
+
+        # Multi-port range -p host:base-(base+2)
+        range_ports = None
+        for _ in range(32):
+            base = 20000 + secrets.randbelow(30000)
+            guards = []
+            try:
+                for p in range(base, base + 3):
+                    g = socket.socket()
+                    g.bind((LOOPBACK, p))
+                    guards.append(g)
+                range_ports = [base, base + 1, base + 2]
+                break
+            except OSError:
+                continue
+            finally:
+                for g in guards:
+                    g.close()
+        if range_ports is None:
+            raise CheckFailed("port-range-unavailable")
+        await spawn(roles, "prange", candidate, [
+            "tcp", "-p", f"{LOOPBACK}:{range_ports[0]}-{range_ports[-1]}", "-P", target, "--lock-port",
+        ], work, capture=True)
+        await wait_for_sockets(
+            roles,
+            [("prange", "tcp", lambda f, p=p: f.local_port == p and f.state == "0A") for p in range_ports],
+            max_wait=BRIDGE_HEAD_START + 2, settle=0.15,
+        )
+        for p in range_ports:
+            await exchange(p)
+        roles["prange"].terminate()
+        async with asyncio.timeout(4):
+            if await roles["prange"].wait() != 0:
+                raise CheckFailed("port-range-shutdown")
+        del roles["prange"]
+        report("lifecycle.port-range.L", "PASS", "three-range-ports-forwarded-and-clean-exit")
+
+        # proxy tools (port open/closed + legacy -a port + ip)
+        open_port = backend.sockets[0].getsockname()[1]
+        with socket.socket() as closed_g:
+            closed_g.bind((LOOPBACK, 0))
+            closed_port = closed_g.getsockname()[1]
+        _, open_out = await upstream_command(candidate, [
+            "tools", "port", "-H", LOOPBACK, "-p", str(open_port), "-t", "2s",
+        ], work, capture=True, label="L")
+        if b"OPEN" not in open_out or f"{LOOPBACK}:{open_port}".encode("ascii") not in open_out:
+            raise CheckFailed("tools-port-open-output")
+        _, closed_out = await upstream_command(candidate, [
+            "tools", "-a", "port", "-H", LOOPBACK, "-p", str(closed_port), "-t", "1s",
+        ], work, capture=True, label="L")
+        if b"CLOSED" not in closed_out or f"{LOOPBACK}:{closed_port}".encode("ascii") not in closed_out:
+            raise CheckFailed("tools-port-closed-output")
+        ip_code, ip_out = await upstream_command(candidate, ["tools", "ip"], work, capture=True, check=False, label="L")
+        if ip_code == 0:
+            ip_text = ip_out.decode("ascii", errors="replace").strip().splitlines()[0]
+            try:
+                socket.inet_aton(ip_text)
+            except OSError:
+                try:
+                    socket.inet_pton(socket.AF_INET6, ip_text)
+                except OSError:
+                    raise CheckFailed("tools-ip-invalid-output") from None
+        elif b"unreachable" not in ip_out.lower() and b"8.8.8.8" not in ip_out:
+            raise CheckFailed("tools-ip-unexpected-error")
+        report("lifecycle.tools.L", "PASS", "tools-port-open-closed-and-ip-checked")
+
+        # keygen --cn ... -d 365 (and reject -d 0)
+        kg_prefix = Path(work) / "life-cn"
+        await upstream_command(candidate, [
+            "keygen", "-C", str(kg_prefix), "--cn", "lifecycle.example.test", "-d", "365",
+        ], work, label="L")
+        crt_path = kg_prefix.with_suffix(".crt")
+        x509 = subprocess.run(
+            ["openssl", "x509", "-in", str(crt_path), "-noout", "-subject", "-dates", "-ext", "subjectAltName"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+        if "lifecycle.example.test" not in x509 or "DNS:lifecycle.example.test" not in x509:
+            raise CheckFailed("keygen-cn-san-mismatch")
+        nb_match = re.search(r"notBefore=(.+)", x509)
+        na_match = re.search(r"notAfter=(.+)", x509)
+        if not nb_match or not na_match:
+            raise CheckFailed("keygen-dates-unparsed")
+        nb = datetime.strptime(" ".join(nb_match[1].split()), "%b %d %H:%M:%S %Y %Z")
+        na = datetime.strptime(" ".join(na_match[1].split()), "%b %d %H:%M:%S %Y %Z")
+        days = (na - nb).total_seconds() / 86400
+        if not (360 <= days <= 370):
+            raise CheckFailed("keygen-days-validity-mismatch")
+        bad_kg_code, _ = await upstream_command(candidate, [
+            "keygen", "-C", str(Path(work) / "bad-days"), "-d", "0",
+        ], work, capture=True, check=False, label="L")
+        if bad_kg_code == 0:
+            raise CheckFailed("keygen-zero-days-accepted")
+        report("lifecycle.keygen-cn-days.L", "PASS", "cn-san-365d-validity-and-zero-days-rejected")
+
+        # rhttp --conf
+        rhttp_token = secrets.token_bytes(64)
+
+        async def rhttp_backend(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                hdr = f"HTTP/1.1 200 OK\r\nContent-Length: {len(rhttp_token)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                writer.write(hdr + rhttp_token)
+                await writer.drain()
+            finally:
+                writer.close()
+
+        rh_srv = await stack.enter_async_context(await asyncio.start_server(rhttp_backend, LOOPBACK, 0))
+        rh_back_port = rh_srv.sockets[0].getsockname()[1]
+        with socket.socket() as rh_guard:
+            rh_guard.bind((LOOPBACK, 0))
+            rh_port = rh_guard.getsockname()[1]
+        rh_toml = Path(work) / "rhttp.toml"
+        rh_toml.write_text(
+            f'[[host]]\nbind = "http://{LOOPBACK}:{rh_port}"\n'
+            f'target = "http://{LOOPBACK}:{rh_back_port}"\n'
+            f'upstream = "{LOOPBACK}:{rh_back_port}"\ntimeout = 3000\n',
+            encoding="ascii",
+        )
+        await spawn(roles, "rhttp", candidate, ["rhttp", "--conf", str(rh_toml)], work, capture=True)
+        await wait_for_sockets(
+            roles,
+            [("rhttp", "tcp", lambda f: f.local_port == rh_port and f.state == "0A")],
+            max_wait=BRIDGE_HEAD_START + 2, settle=0.15,
+        )
+        rh_reader, rh_writer = await asyncio.open_connection(LOOPBACK, rh_port)
+        try:
+            rh_writer.write(f"GET /check HTTP/1.1\r\nHost: {LOOPBACK}:{rh_port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            await rh_writer.drain()
+            rh_head = await rh_reader.readuntil(b"\r\n\r\n")
+            if not re.match(rb"HTTP/1\.[01] 200\b", rh_head) or await rh_reader.readexactly(len(rhttp_token)) != rhttp_token:
+                raise CheckFailed("rhttp-conf-response")
+        finally:
+            rh_writer.close()
+            await rh_writer.wait_closed()
+        roles["rhttp"].terminate()
+        async with asyncio.timeout(4):
+            if await roles["rhttp"].wait() != 0:
+                raise CheckFailed("rhttp-conf-shutdown")
+        del roles["rhttp"]
+        report("lifecycle.rhttp-conf.L", "PASS", "rhttp-conf-flag-proxied-and-clean-exit")
+
+        # lifecycle.tools-s5udp.LU & .UL: cross-interop tools -a s5udp against UDP DNS on loopback
+        dns_sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        dns_sock.bind((LOOPBACK, 0))
+        dns_sock.setblocking(False)
+        dns_port = dns_sock.getsockname()[1]
+        dns_seen = []
+        active_socks_pid = [None]
+        s5_domain = "s5udp.example.test"
+        s5_ip = "203.0.113.42"
+
+        async def s5udp_dns_responder():
+            while True:
+                packet, peer = await loop.sock_recvfrom(dns_sock, 4096)
+                if len(packet) < 12:
+                    continue
+                try:
+                    owner, qend = dns_wire_name(packet, 12)
+                except CheckFailed:
+                    continue
+                if qend + 4 > len(packet):
+                    continue
+                # Verify socket ownership before replying while the SOCKS5 proxy
+                # is actively waiting on this outbound UDP socket (L closes its
+                # per-association UDP socket immediately once tools exits).
+                socks_pid = active_socks_pid[0]
+                owned_by_socks = (
+                    socks_pid is not None
+                    and peer[0] == LOOPBACK
+                    and any(
+                        f.local_port == peer[1] and f.remote_port in (dns_port, 0)
+                        for f in owned_sockets(socks_pid, "udp")
+                    )
+                )
+                dns_seen.append((owner, peer, owned_by_socks))
+                header = packet[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
+                question = packet[12 : qend + 4]
+                answer = dns_record(b"\xc0\x0c", 1, socket.inet_aton(s5_ip))
+                await loop.sock_sendto(dns_sock, header + question + answer, peer)
+
+        dns_task = asyncio.create_task(s5udp_dns_responder())
+        try:
+            for stage, tools_label, socks_label in (
+                ("lifecycle.tools-s5udp.LU", "L", "U"),
+                ("lifecycle.tools-s5udp.UL", "U", "L"),
+            ):
+                s5_roles = {}
+                try:
+                    async with asyncio.timeout(EXCHANGE_TIMEOUT):
+                        with socket.socket() as s5g:
+                            s5g.bind((LOOPBACK, 0))
+                            s5_port = s5g.getsockname()[1]
+                        await spawn(s5_roles, "socks", binaries[socks_label], [
+                            "socks", "-p", f"{LOOPBACK}:{s5_port}", "--udp",
+                        ], work)
+                        await wait_for_sockets(
+                            s5_roles,
+                            [("socks", "tcp", lambda f, p=s5_port: f.local_port == p and f.state == "0A")],
+                            max_wait=BRIDGE_HEAD_START + 2, settle=0.15,
+                        )
+                        active_socks_pid[0] = s5_roles["socks"].pid
+                        before_seen = len(dns_seen)
+                        code, out = await upstream_command(
+                            binaries[tools_label],
+                            [
+                                "tools", "-a", "s5udp",
+                                "--s5addr", f"{LOOPBACK}:{s5_port}",
+                                "--s5dns", f"{LOOPBACK}:{dns_port}",
+                                "--s5domain", s5_domain,
+                            ],
+                            work, capture=True, check=False, label=tools_label,
+                        )
+                        if code != 0:
+                            raise CheckFailed("tools-s5udp-exit")
+                        if s5_ip.encode("ascii") not in out or b"\tA\t" not in out:
+                            if s5_ip.encode("ascii") not in out or b" A " not in out:
+                                raise CheckFailed("tools-s5udp-missing-a-record")
+                        if len(dns_seen) <= before_seen:
+                            raise CheckFailed("tools-s5udp-dns-not-queried")
+                        _, _, owned_by_socks = dns_seen[-1]
+                        if not owned_by_socks:
+                            raise CheckFailed("tools-s5udp-dns-owner-mismatch")
+                except (CheckFailed, OSError, TimeoutError) as exc:
+                    reason = str(exc) if isinstance(exc, CheckFailed) else "tools-s5udp-exchange"
+                    report(stage, "FAIL", reason)
+                    failed = True
+                else:
+                    report(stage, "PASS", "s5udp-dns-a-record-resolved")
+                finally:
+                    active_socks_pid[0] = None
+                    await finish(s5_roles)
+        finally:
+            dns_task.cancel()
+            await asyncio.gather(dns_task, return_exceptions=True)
+
+        # lifecycle.pprof-debugger.L: --trace --pprof --debug-dir --debugger -> HTTP 200 & 5 .prof files
+        pprof_roles = {}
+        try:
+            async with asyncio.timeout(EXCHANGE_TIMEOUT):
+                dbg_dir = Path(work) / "pprof-artifacts"
+                with socket.socket() as pg, socket.socket() as dg:
+                    pg.bind((LOOPBACK, 0))
+                    dg.bind((LOOPBACK, 0))
+                    p_port, dbg_port = pg.getsockname()[1], dg.getsockname()[1]
+                await spawn(pprof_roles, "http", candidate, [
+                    "http", "--trace", "--pprof", "--debug-dir", str(dbg_dir),
+                    "--debugger", f"{LOOPBACK}:{dbg_port}", "-p", f"{LOOPBACK}:{p_port}",
+                ], work)
+                await wait_for_sockets(
+                    pprof_roles,
+                    [
+                        ("http", "tcp", lambda f, p=p_port: f.local_port == p and f.state == "0A"),
+                        ("http", "tcp", lambda f, p=dbg_port: f.local_port == p and f.state == "0A"),
+                    ],
+                    max_wait=BRIDGE_HEAD_START + 2, settle=0.2,
+                )
+                pr, pw = await asyncio.open_connection(LOOPBACK, dbg_port)
+                try:
+                    pw.write(
+                        f"GET /proxy/.pprof/ HTTP/1.1\r\nHost: {LOOPBACK}:{dbg_port}\r\n"
+                        f"Connection: close\r\n\r\n".encode("ascii")
+                    )
+                    await pw.drain()
+                    head = await pr.readuntil(b"\r\n\r\n")
+                    if not head.startswith(b"HTTP/1.1 200"):
+                        raise CheckFailed("pprof-http-status")
+                    await pr.read()
+                finally:
+                    pw.close()
+                    await pw.wait_closed()
+                pprof_roles["http"].terminate()
+                if await pprof_roles["http"].wait() != 0:
+                    raise CheckFailed("pprof-clean-exit")
+                del pprof_roles["http"]
+                for prof_name in ("cpu.prof", "memory.prof", "block.prof", "goroutine.prof", "threadcreate.prof"):
+                    prof_path = dbg_dir / prof_name
+                    if not prof_path.is_file() or prof_path.stat().st_size == 0:
+                        raise CheckFailed(f"pprof-missing-{prof_name.replace('.', '-')}")
+        except (CheckFailed, OSError, EOFError, TimeoutError, asyncio.IncompleteReadError) as exc:
+            reason = str(exc) if isinstance(exc, CheckFailed) else "pprof-debugger-error"
+            report("lifecycle.pprof-debugger.L", "FAIL", reason)
+            failed = True
+        else:
+            report("lifecycle.pprof-debugger.L", "PASS", "pprof-http-200-and-five-profile-files")
+        finally:
+            await finish(pprof_roles)
+
+        # lifecycle.global-flags-version.L: leading --nolog before subcommand & subcommand --version
+        gf_roles = {}
+        try:
+            async with asyncio.timeout(EXCHANGE_TIMEOUT):
+                with socket.socket() as gg:
+                    gg.bind((LOOPBACK, 0))
+                    gf_port = gg.getsockname()[1]
+                await spawn(gf_roles, "http", candidate, [
+                    "--nolog", "http", "-p", f"{LOOPBACK}:{gf_port}",
+                ], work, capture=True)
+                await wait_for_sockets(
+                    gf_roles,
+                    [("http", "tcp", lambda f, p=gf_port: f.local_port == p and f.state == "0A")],
+                    max_wait=BRIDGE_HEAD_START + 2, settle=0.15,
+                )
+                gr, gw = await asyncio.open_connection(LOOPBACK, gf_port)
+                try:
+                    gw.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                    await gw.drain()
+                    head = await gr.readuntil(b"\r\n\r\n")
+                    if not re.match(rb"HTTP/1\.[01] 200\b", head):
+                        raise CheckFailed("global-nolog-connect-status")
+                    gw.write(challenge)
+                    await gw.drain()
+                    gw.write_eof()
+                    if await gr.readexactly(len(reply)) != reply:
+                        raise CheckFailed("global-nolog-connect-reply")
+                finally:
+                    gw.close()
+                    await gw.wait_closed()
+                gf_roles["http"].terminate()
+                console, _ = await gf_roles["http"].communicate()
+                if gf_roles["http"].returncode != 0:
+                    raise CheckFailed("global-nolog-shutdown")
+                del gf_roles["http"]
+                if console:
+                    raise CheckFailed("global-nolog-emitted-output")
+
+                v_code, v_out = await upstream_command(
+                    candidate, ["http", "--version"], work, capture=True, check=False, label="L",
+                )
+                if v_code != 0 or b"version" not in v_out.lower():
+                    raise CheckFailed("subcommand-version-failed")
+        except (CheckFailed, OSError, EOFError, TimeoutError, asyncio.IncompleteReadError) as exc:
+            reason = str(exc) if isinstance(exc, CheckFailed) else "global-flags-version-error"
+            report("lifecycle.global-flags-version.L", "FAIL", reason)
+            failed = True
+        else:
+            report("lifecycle.global-flags-version.L", "PASS", "leading-nolog-proxied-and-subcmd-version-ok")
+        finally:
+            await finish(gf_roles)
+
+        # lifecycle.daemon-preflight.L: invalid daemon exits non-zero; valid daemon proxies and stops cleanly
+        daemon_pid = None
+        try:
+            async with asyncio.timeout(EXCHANGE_TIMEOUT + 6):
+                bad_code, bad_out = await upstream_command(
+                    candidate, ["http", "--daemon", "-p", "invalid_listen_addr"],
+                    work, capture=True, check=False, label="L",
+                )
+                if bad_code == 0 or b"daemon started" in bad_out.lower() or not bad_out.strip():
+                    raise CheckFailed("invalid-daemon-not-rejected")
+
+                with socket.socket() as dg:
+                    dg.bind((LOOPBACK, 0))
+                    d_port = dg.getsockname()[1]
+                env = {"HOME": work, "TMPDIR": work, "PATH": os.defpath, "LC_ALL": "C"}
+                starter = await asyncio.create_subprocess_exec(
+                    str(candidate), "http", "--daemon", "-p", f"{LOOPBACK}:{d_port}",
+                    cwd=work, env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True, close_fds=True,
+                )
+                try:
+                    d_out, _ = await starter.communicate()
+                except BaseException:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(starter.pid, signal.SIGKILL)
+                    raise
+                if starter.returncode != 0:
+                    raise CheckFailed("valid-daemon-exit-nonzero")
+                pid_match = re.search(rb"daemon started, pid:\s*(\d+)", d_out)
+                if not pid_match:
+                    raise CheckFailed("valid-daemon-missing-pid")
+                daemon_pid = int(pid_match.group(1))
+                if not Path(f"/proc/{daemon_pid}").exists() or not os.path.samefile(f"/proc/{daemon_pid}/exe", candidate):
+                    raise CheckFailed("valid-daemon-pid-mismatch")
+                if Flow(True, d_port, 0, "0A") not in owned_sockets(daemon_pid, "tcp"):
+                    raise CheckFailed("valid-daemon-not-listening")
+
+                dr, dw = await asyncio.open_connection(LOOPBACK, d_port)
+                try:
+                    dw.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                    await dw.drain()
+                    head = await dr.readuntil(b"\r\n\r\n")
+                    if not re.match(rb"HTTP/1\.[01] 200\b", head):
+                        raise CheckFailed("valid-daemon-connect-status")
+                    dw.write(challenge)
+                    await dw.drain()
+                    dw.write_eof()
+                    if await dr.readexactly(len(reply)) != reply:
+                        raise CheckFailed("valid-daemon-connect-reply")
+                finally:
+                    dw.close()
+                    await dw.wait_closed()
+        except (CheckFailed, OSError, EOFError, TimeoutError, asyncio.IncompleteReadError) as exc:
+            reason = str(exc) if isinstance(exc, CheckFailed) else "daemon-preflight-error"
+            report("lifecycle.daemon-preflight.L", "FAIL", reason)
+            failed = True
+        else:
+            report("lifecycle.daemon-preflight.L", "PASS", "invalid-daemon-rejected-and-valid-daemon-proxied")
+        finally:
+            if daemon_pid is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(daemon_pid, signal.SIGTERM)
+                stop_deadline = loop.time() + 4.0
+                while Path(f"/proc/{daemon_pid}").exists() and loop.time() < stop_deadline:
+                    await asyncio.sleep(0.05)
+                if Path(f"/proc/{daemon_pid}").exists():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(daemon_pid, signal.SIGKILL)
+    return int(failed)
 
 
 async def tunnel_p2p_suite(binaries, work, udp, *, scope="vendor"):
@@ -4220,11 +6161,13 @@ async def tunnel_p2p_suite(binaries, work, udp, *, scope="vendor"):
             mixed, failed = False, True
         baseline = True
         matrices = CASES if mixed else ("LLL",)
+        if not vendor and has_p2p and profile in ("tcp-p2p", "tcp-reuse-p2p", "udp-p2p"):
+            matrices = ("LLL", "LUL", "ULU")
         if mixed and profile == "tcp-port-p2p":
             matrices = ("UUU", "LLL", "ULU")
         if mixed and profile == "tcp-targets-p2p":
             matrices = ("UUU", "LLL", "LUU")
-        if vendor and has_p2p and profile == "tcp-reuse-p2p":
+        if vendor and has_p2p and profile in ("tcp-p2p", "tcp-reuse-p2p", "udp-p2p"):
             matrices += ("LUL",)
         for matrix in matrices:
             stage = f"p2p.{profile}.{matrix}"
@@ -5302,6 +7245,8 @@ async def redirect_case(candidate, work, mode, listen_port, target_port):
     server_tls = client_tls = None
     roles = {}
     authorities = []
+    perf_phase = False
+    perf_size = 8 * 1024 * 1024
     async with contextlib.AsyncExitStack() as stack:
         if mode == "http":
             prefix = Path(work) / "origin"
@@ -5312,7 +7257,18 @@ async def redirect_case(candidate, work, mode, listen_port, target_port):
 
         async def exchange(reader, writer):
             try:
-                if await reader.readexactly(len(request)) == request:
+                if perf_phase:
+                    hasher = hashlib.sha256()
+                    remaining = perf_size
+                    while remaining > 0:
+                        chunk = await reader.read(min(65536, remaining))
+                        if not chunk:
+                            return
+                        hasher.update(chunk)
+                        remaining -= len(chunk)
+                    writer.write(hasher.digest())
+                    await writer.drain()
+                elif await reader.readexactly(len(request)) == request:
                     writer.write(reply)
                     await writer.drain()
             finally:
@@ -5386,6 +7342,34 @@ async def redirect_case(candidate, work, mode, listen_port, target_port):
                         await w.wait_closed()
                 if authorities != [[b"CONNECT", target.encode("ascii")]]:
                     raise CheckFailed("unexpected-original-destination-or-self-connect")
+            perf_phase = True
+            perf_block = secrets.token_bytes(1024 * 1024)
+            perf_view = memoryview(perf_block)
+            async with asyncio.timeout(30):
+                r, w = await asyncio.open_connection(origin, target_port, local_addr=("127.0.0.2", 0),
+                                                     ssl=client_tls, server_hostname=origin if client_tls else None)
+                try:
+                    hasher = hashlib.sha256()
+                    sent = 0
+                    t0 = time.perf_counter()
+                    while sent < perf_size:
+                        off = sent % len(perf_block)
+                        step = min(65536, len(perf_block) - off, perf_size - sent)
+                        chunk = perf_view[off : off + step]
+                        hasher.update(chunk)
+                        w.write(chunk)
+                        await w.drain()
+                        sent += step
+                    if await r.readexactly(32) != hasher.digest():
+                        raise CheckFailed("redirect-perf-sha256-mismatch")
+                    elapsed = max(time.perf_counter() - t0, 1e-6)
+                finally:
+                    w.close()
+                    await w.wait_closed()
+            if len(authorities) != 2 or authorities[-1] != [b"CONNECT", target.encode("ascii")]:
+                raise CheckFailed("redirect-perf-unexpected-destination")
+            mbps = (perf_size / (1024.0 * 1024.0)) / elapsed
+            report(f"redir.{mode}-throughput.L", "INFO", f"l-{mbps:.2f}mbps-8mib-{elapsed:.2f}s")
         finally:
             await finish(roles)
 
@@ -5849,6 +7833,76 @@ async def rhttp_suite(binaries, work):
         failed |= rhttp_compare(case, responses, visits, host_names, proofs[case.name])
     if cleanup_error is not None:
         raise cleanup_error
+
+    # rhttp.lb-batch.L: verify --lb-method batch routes around a dead/refused backend
+    async def rhttp_lb_batch_case():
+        token = secrets.token_bytes(48)
+
+        async def healthy_backend(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(len(token)).encode("ascii")
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + token
+                )
+                await writer.drain()
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        roles = {}
+        try:
+            async with await asyncio.start_server(healthy_backend, LOOPBACK, 0) as good_srv:
+                good_port = good_srv.sockets[0].getsockname()[1]
+                with socket.socket() as dead_guard:
+                    dead_guard.bind((LOOPBACK, 0))
+                    dead_port = dead_guard.getsockname()[1]
+                with socket.socket() as entry_guard:
+                    entry_guard.bind((LOOPBACK, 0))
+                    entry_port = entry_guard.getsockname()[1]
+                batch_toml = Path(work) / "rhttp-batch.toml"
+                batch_toml.write_text(
+                    f'[[host]]\n'
+                    f'bind = "http://{LOOPBACK}:{entry_port}/"\n'
+                    f'target = "http://{LOOPBACK}:{good_port}/"\n'
+                    f'upstream = "{LOOPBACK}:{dead_port} {LOOPBACK}:{good_port}"\n'
+                    f'timeout = 3000\n',
+                    encoding="ascii",
+                )
+                await spawn(roles, "rhttp", binaries["L"], [
+                    "rhttp", "-c", str(batch_toml), "--lb-method", "batch",
+                ], work)
+                await wait_for_sockets(
+                    roles,
+                    [("rhttp", "tcp", lambda f: f.local_port == entry_port and f.state == "0A")],
+                    max_wait=BRIDGE_HEAD_START + 2, settle=0.15,
+                )
+                for _ in range(5):
+                    reader, writer = await asyncio.open_connection(LOOPBACK, entry_port)
+                    try:
+                        writer.write(
+                            f"GET /batch HTTP/1.1\r\nHost: {LOOPBACK}:{entry_port}\r\n"
+                            f"Connection: close\r\n\r\n".encode("ascii")
+                        )
+                        await writer.drain()
+                        head = await reader.readuntil(b"\r\n\r\n")
+                        if not re.match(rb"HTTP/1\.[01] 200\b", head):
+                            raise CheckFailed("rhttp-batch-status")
+                        if await reader.readexactly(len(token)) != token:
+                            raise CheckFailed("rhttp-batch-body")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+        finally:
+            await finish(roles)
+
+    failed |= await check_stage(
+        "rhttp.lb-batch.L", rhttp_lb_batch_case(),
+        "batch-lb-routed-around-dead-backend", timeout=EXCHANGE_TIMEOUT + 6,
+    )
     return failed
 
 
@@ -5860,8 +7914,8 @@ async def run_family(args, binaries, family, names, fixture):
     if family == "p2p":
         return await tunnel_p2p_suite(binaries, fixture, args.udp, scope=args.scope)
     if family == "lifecycle":
-        async with asyncio.timeout(45):
-            return await lifecycle_suite(binaries["L"], fixture)
+        async with asyncio.timeout(150):
+            return await lifecycle_suite(binaries, fixture)
     if family == "sps":
         return await sps_suite(binaries, fixture)
     if family == "callbacks":
@@ -5896,7 +7950,7 @@ async def run_family(args, binaries, family, names, fixture):
     if family == "forward":
         return await forward_suite(binaries, fixture, scope=args.scope)
     if family == "transport":
-        return await transport_suite(binaries, fixture)
+        return await transport_suite(binaries, fixture, scope=args.scope)
     vendor = args.scope == "vendor"
     label = "U" if vendor else "L"
     side = "upstream" if vendor else "candidate"
@@ -5912,15 +7966,16 @@ async def run_family(args, binaries, family, names, fixture):
     report(help_stage, "INFO", "server-udp-flag-listed" if udp_flag else "server-udp-flag-unlisted")
     udp_rejected = False
     if args.udp:
+        probe_label = "U" if (vendor or family == "mux") else label
         code, diagnostic = await upstream_command(
-            binaries[label], [server, "--udp", "--help"], fixture, capture=True, check=False, label=label
+            binaries[probe_label], [server, "--udp", "--help"], fixture, capture=True, check=False, label=probe_label
         )
         udp_rejected = bool(code and re.search(
             rb"(?:unknown|unrecognized|undefined|not defined)[^\r\n]{0,96}--?udp\b",
             diagnostic, re.IGNORECASE,
         ))
         if udp_rejected:
-            report(help_stage, "LIMIT" if vendor else "FAIL", "server-parser-rejects-udp-flag")
+            report(help_stage, "LIMIT" if (vendor or family == "mux") else "FAIL", "server-parser-rejects-udp-flag")
         elif code == 0:
             report(help_stage, "INFO", "server-udp-help-command-accepted")
         else:
@@ -5933,21 +7988,24 @@ async def run_family(args, binaries, family, names, fixture):
             report(f"{family}.plain", "BLOCKED", "requested-plaintext-transport")
             return 1
     links = ["plain"] if plain else ["tls"]
-    if not vendor and family == "multi" and plain and not args.plain_only:
+    if family == "mux" and plain and not args.plain_only:
+        links.extend(["tls", "kcp"])
+    elif not vendor and family == "multi" and plain and not args.plain_only:
         # The candidate adds plaintext selectors. Keep the manual's default TLS path as well.
         links.append("tls")
     cert_args = []
     if "tls" in links:
         if not all({b"cert", b"key"} <= options[role] for role in names):
             raise CheckFailed(f"{side}-default-tls-options-unlisted")
-        await upstream_command(binaries[label], ["keygen", "-C", str(Path(fixture) / "proxy")], fixture, label=label)
+        cert_label = "U" if (vendor or family == "mux") else label
+        await upstream_command(binaries[cert_label], ["keygen", "-C", str(Path(fixture) / "proxy")], fixture, label=cert_label)
         cert = Path(fixture) / "proxy.crt"
         key = Path(fixture) / "proxy.key"
         if not all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in (cert, key)):
             raise CheckFailed(f"{side}-keygen-fixture")
         cert_args = ["-C", str(cert), "-K", str(key)]
 
-    failed = not vendor and (not plain or udp_rejected)
+    failed = not vendor and (not plain or (udp_rejected and family != "mux"))
     for link in links:
         failed |= await tunnel_matrix(binaries, names, family, link, cert_args if link == "tls" else [],
                                       udp=args.udp, udp_rejected=udp_rejected, vendor=vendor)
@@ -5956,19 +8014,28 @@ async def run_family(args, binaries, family, names, fixture):
 
 async def tunnel_matrix(binaries, names, family, link, cert_args, *, udp, udp_rejected, vendor):
     success = True
+    mixed = vendor or family == "mux"
     profiles = ["tcp"]
     if family == "mux":
-        profiles.append("tcp-compressed")
+        if link in ("plain", "tls"):
+            profiles.append("tcp-compressed")
         if link == "plain":
             profiles.append("tcp-mapping")
     if udp:
-        profiles.extend(UDP_CASES)
+        if family == "mux" and link != "plain":
+            profiles.append("udp")
+        else:
+            profiles.extend(UDP_CASES)
+            if family == "mux" and link == "plain":
+                profiles.append("udp-compressed")
     for profile in profiles:
-        baseline_ok = not (vendor and profile == "udp-default-flag" and udp_rejected)
+        candidate_only_profile = profile == "udp-compressed"
+        baseline_ok = True if candidate_only_profile else not (mixed and profile == "udp-default-flag" and udp_rejected)
         if not baseline_ok:
             report(f"{family}.{link}.{profile}.UUU", "LIMIT", "upstream-server-rejects-udp-flag")
             success = False
-        for matrix in CASES if vendor else ("LLL",):
+        matrices = ("LLL",) if candidate_only_profile else (CASES if mixed else ("LLL",))
+        for matrix in matrices:
             stage = f"{family}.{link}.{profile}.{matrix}"
             if not baseline_ok and matrix != "LLL":
                 if matrix != "UUU":
@@ -5984,7 +8051,8 @@ async def tunnel_matrix(binaries, names, family, link, cert_args, *, udp, udp_re
                 report(stage, status, reason)
                 if reason in ("child-cleanup-deadline", "child-cleanup-failed"):
                     raise
-                success = False
+                if matrix != "UUU" or vendor:
+                    success = False
                 if matrix == "UUU":
                     baseline_ok = False
             else:
@@ -6004,7 +8072,7 @@ async def main(args):
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, cancel_once)
     try:
-        candidate_only = args.scope == "supported" and args.family in ("mux", "multi", "both", "p2p", "cluster")
+        candidate_only = args.scope == "supported" and args.family in ("multi", "cluster")
         binaries = preflight(args, candidate_only=candidate_only)
         report("setup", "PASS", "distinct-candidate-isolated-loopback" if candidate_only
                else "pinned-upstream-distinct-candidate-isolated-loopback")

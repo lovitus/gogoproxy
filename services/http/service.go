@@ -40,6 +40,7 @@ type Config struct {
 	KeyFile   string
 	CertBytes []byte
 	KeyBytes  []byte
+	CABytes   []byte
 
 	// Upstream / parent
 	ParentAddrs     []string // parsed from -P (multiple for LB)
@@ -51,6 +52,8 @@ type Config struct {
 	SSHPass          string
 	SSHKey           string
 	SSHKeyPassphrase string
+	SSHKnownHosts    string
+	SSHHostKeySHA256 string
 
 	// Smart routing
 	Always        bool   // always use parent
@@ -81,11 +84,12 @@ type Config struct {
 	MaxConnsRate int64
 
 	// Load balancing
-	LBMethod     string
-	LBTimeout    time.Duration
-	LBRetryTime  time.Duration
-	LBHashTarget bool
-	LBOnlyHA     bool
+	LBMethod             string
+	LBTimeout            time.Duration
+	LBRetryTime          time.Duration
+	LBHashTarget         bool
+	LBOnlyHA             bool
+	LBDisableHealthCheck bool
 
 	// Custom encryption / compression
 	EncryptKey       string
@@ -106,12 +110,16 @@ type Config struct {
 	IPLimitFile string
 
 	// Misc
-	GatewayIP    string
-	LocalBindIPs []string
-	Timeout      time.Duration
-	DNSAddresses []string
-	DNSTTL       time.Duration
-	DNSInterface string
+	GatewayIP         string
+	LocalBindIPs      []string
+	Timeout           time.Duration
+	HTTPHeaderBuffer  int
+	HTTPHeaderTimeout time.Duration
+	DisableProxyHost  bool
+	DNSAddresses      []string
+	DNSTTL            time.Duration
+	DNSInterface      string
+	HostsFile         string
 
 	// Traffic / control callbacks
 	TrafficURL      string
@@ -156,6 +164,7 @@ type Service struct {
 	connLimit           *utils.ConcurrentLimiter
 	bindSelector        *utils.BindSelector
 	loopGuard           *utils.ProxyLoopGuard
+	originalDst         func(net.Conn) (string, error)
 	cancel              context.CancelFunc
 }
 
@@ -164,6 +173,12 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, raw := range cfg.ParentAddrs {
+		addr, _ := utils.SplitUpstreamWeight(raw)
+		if ep, parseErr := utils.ParseUpstreamEndpoint(addr, "http"); parseErr == nil && ep.IsLuminati() {
+			return nil, errors.New("HTTP upstream luminati mode is unsupported; use a standard HTTP CONNECT upstream")
+		}
+	}
 	mode := strings.ToLower(strings.TrimSpace(cfg.Intelligent))
 	if mode != "" && mode != "intelligent" && mode != "direct" && mode != "parent" {
 		return nil, fmt.Errorf("invalid intelligent mode %q", cfg.Intelligent)
@@ -171,18 +186,22 @@ func New(cfg Config) (*Service, error) {
 	if cfg.MaxConns < 0 || cfg.MaxConnsRate < 0 || cfg.RateLimit < 0 {
 		return nil, fmt.Errorf("http connection and rate limits cannot be negative")
 	}
+	if cfg.HTTPHeaderBuffer < 0 || cfg.HTTPHeaderTimeout < 0 {
+		return nil, fmt.Errorf("http header buffer and timeout cannot be negative")
+	}
 	if !lb.ValidMethod(lb.Method(cfg.LBMethod)) {
 		return nil, fmt.Errorf("invalid load-balance method %q", cfg.LBMethod)
 	}
 	if err := utils.ValidateTrafficMode(cfg.TrafficMode); err != nil {
 		return nil, err
 	}
-	resolver, err := utils.NewProxyDNSResolver(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface)
+	resolver, err := utils.NewProxyDNSResolverWithHosts(cfg.DNSAddresses, cfg.DNSTTL, cfg.DNSInterface, cfg.HostsFile)
 	if err != nil {
 		return nil, err
 	}
 	s := &Service{
 		cfg:          cfg,
+		originalDst:  transparent.OriginalDst,
 		resolver:     resolver,
 		userLimit:    auth.NewUserConnLimiter(),
 		ipLimit:      auth.NewUserConnLimiter(),
@@ -231,21 +250,27 @@ func New(cfg Config) (*Service, error) {
 	}
 
 	// Auth
-	var localAuth auth.Authenticator
+	var fileAuth *auth.FileAuth
+	var staticAuth *auth.StaticAuth
 	s.localCredentialAuth = cfg.AuthURL != "" || cfg.AuthFile != "" || len(cfg.AuthPairs) > 0
 	if cfg.AuthFile != "" {
 		fa, err := auth.NewFileAuth(cfg.AuthFile)
 		if err != nil {
 			return nil, fmt.Errorf("auth file: %w", err)
 		}
-		localAuth = fa
-	} else if len(cfg.AuthPairs) > 0 {
-		staticAuth, err := auth.NewStaticAuthStrict(cfg.AuthPairs)
+		fileAuth = fa
+	}
+	if len(cfg.AuthPairs) > 0 {
+		sa, err := auth.NewStaticAuthStrict(cfg.AuthPairs)
 		if err != nil {
+			if fileAuth != nil {
+				_ = auth.Close(fileAuth)
+			}
 			return nil, fmt.Errorf("auth pair: %w", err)
 		}
-		localAuth = staticAuth
+		staticAuth = sa
 	}
+	localAuth := auth.NewLocalAuth(fileAuth, staticAuth)
 	var apiAuth auth.Authenticator
 	if cfg.AuthURL != "" {
 		apiAuth = auth.NewAPIAuthWithCacheProxy(cfg.AuthURL, 3*time.Second, cfg.AuthCache, cfg.AuthFailCache, cfg.AuthProxy)
@@ -273,7 +298,8 @@ func New(cfg Config) (*Service, error) {
 		// The parent transport still carries the service resolver for QUIC.
 		s.balancer = lb.NewWithProbe(cfg.ParentAddrs, method, cfg.LBHashTarget, cfg.LBOnlyHA,
 			cfg.LBRetryTime, cfg.LBTimeout, lb.ProbeRoute{Jumper: jumper,
-				Bind: s.bindSelector, Listeners: cfg.LocalAddrs, Parent: s.parentTransport(), ProxyProtocol: "http"})
+				Bind: s.bindSelector, Listeners: cfg.LocalAddrs, Parent: s.parentTransport(), ProxyProtocol: "http",
+				DisableHealthCheck: cfg.LBDisableHealthCheck})
 	}
 	s.control.SetInvalidator(func(user, ip string) { auth.InvalidateCache(s.authn, user, ip) })
 	keepGeoIP = true
@@ -312,6 +338,7 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 		KeyFile:    s.cfg.KeyFile,
 		CertBytes:  s.cfg.CertBytes,
 		KeyBytes:   s.cfg.KeyBytes,
+		CABytes:    s.cfg.CABytes,
 		EncryptKey: localKey,
 		Compress:   localCompress,
 		KCPKey:     s.cfg.KCPKey,
@@ -422,33 +449,51 @@ func (s *Service) handleConn(ctx context.Context, conn net.Conn) {
 		s.serveRequest(ctx, conn, nil, stream.Request, timeout)
 		return
 	}
-
-	br := bufio.NewReaderSize(conn, utils.MaxPeekClientHello)
-	if host, tlsHello, err := utils.PeekTLSClientHello(br); tlsHello {
-		if err != nil {
-			utils.Warn("http transparent TLS from %s: %v", conn.RemoteAddr(), err)
+	if s.cfg.HTTPHeaderTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(s.cfg.HTTPHeaderTimeout)); err != nil {
 			return
 		}
-		target := ""
-		original, originalErr := transparent.OriginalDst(conn)
-		if originalErr == nil && !sameTCPDestination(original, conn.LocalAddr().String()) {
-			target = original
-		}
-		if host != "" {
-			port := "443"
-			if _, originalPort, splitErr := net.SplitHostPort(target); splitErr == nil {
-				port = originalPort
-			}
-			target = net.JoinHostPort(host, port)
-		}
-		if target == "" {
-			utils.Warn("http transparent TLS from %s has neither SNI nor original destination", conn.RemoteAddr())
-			return
-		}
-		s.handleTransparentTLS(ctx, &utils.ReaderConn{Conn: conn, Reader: br}, target)
-		return
 	}
-	br, err := utils.BufferedProxyRequest(br, utils.ProxyHeaderLimit)
+
+	headerBuf := s.cfg.HTTPHeaderBuffer
+	if headerBuf < 64 {
+		headerBuf = 4096
+	}
+	br := bufio.NewReaderSize(conn, headerBuf)
+	if first, peekErr := br.Peek(1); peekErr == nil && first[0] == 0x16 {
+		tlsBR := bufio.NewReaderSize(br, utils.MaxPeekClientHello)
+		if host, tlsHello, err := utils.PeekTLSClientHello(tlsBR); tlsHello {
+			if err != nil {
+				utils.Warn("http transparent TLS from %s: %v", conn.RemoteAddr(), err)
+				return
+			}
+			target := ""
+			original, originalErr := s.originalDst(conn)
+			if originalErr == nil && !sameTCPDestination(original, conn.LocalAddr().String()) {
+				target = original
+			}
+			if host != "" {
+				port := "443"
+				if _, originalPort, splitErr := net.SplitHostPort(target); splitErr == nil {
+					port = originalPort
+				}
+				target = net.JoinHostPort(host, port)
+			}
+			if target == "" {
+				utils.Warn("http transparent TLS from %s has neither SNI nor original destination", conn.RemoteAddr())
+				return
+			}
+			if s.cfg.HTTPHeaderTimeout > 0 {
+				if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+					return
+				}
+			}
+			s.handleTransparentTLS(ctx, &utils.ReaderConn{Conn: conn, Reader: tlsBR}, target)
+			return
+		}
+		br = tlsBR
+	}
+	br, err := utils.BufferedProxyRequestSize(br, utils.ProxyHeaderLimit, s.cfg.HTTPHeaderBuffer)
 	if err != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
@@ -456,6 +501,11 @@ func (s *Service) handleConn(ctx context.Context, conn net.Conn) {
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
+	}
+	if s.cfg.HTTPHeaderTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return
+		}
 	}
 	if req.Method == http.MethodConnect && (req.ContentLength > 0 || len(req.TransferEncoding) != 0) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -470,6 +520,16 @@ func (s *Service) handleConn(ctx context.Context, conn net.Conn) {
 
 func (s *Service) serveRequest(ctx context.Context, conn net.Conn, br *bufio.Reader, req *http.Request, timeout time.Duration) {
 	host, err := utils.HTTPProxyTarget(req)
+	if err != nil && req.Method != http.MethodConnect && req.ProtoMajor == 1 && req.ProtoMinor == 0 && req.Host == "" && (req.URL == nil || req.URL.Host == "") {
+		if original, origErr := s.originalDst(conn); origErr == nil && !sameTCPDestination(original, conn.LocalAddr().String()) {
+			host = original
+			req.Host = original
+			if req.URL != nil {
+				req.URL.Host = original
+			}
+			err = nil
+		}
+	}
 	if err != nil {
 		_ = utils.WriteProxyStatus(conn, http.StatusBadRequest)
 		return
@@ -719,16 +779,15 @@ func (s *Service) dialTarget(ctx context.Context, host, clientAddr, listenerAddr
 		decision = filter.DecisionProxy
 	} else {
 		decision = s.domFilt.Decide(host)
-		if decision == filter.DecisionUnknown && s.cfg.GeoCountry != "" {
-			// GeoSite check.
-			if s.geoSiteList != nil && s.geoSiteList.Match(host) {
+		if decision == filter.DecisionUnknown && s.geoSiteList != nil && s.geoSiteList.Match(host) {
+			decision = filter.DecisionProxy
+		}
+		if decision == filter.DecisionUnknown && s.geoIPReader != nil && s.cfg.GeoCountry != "" {
+			geoCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			cc, _ := s.geoIPReader.LookupCountryWithResolver(geoCtx, s.resolver, host)
+			cancel()
+			if strings.EqualFold(cc, s.cfg.GeoCountry) {
 				decision = filter.DecisionProxy
-			}
-			// GeoIP check.
-			if decision == filter.DecisionUnknown && s.geoIPReader != nil {
-				if cc, _ := s.geoIPReader.LookupCountry(host); cc == s.cfg.GeoCountry {
-					decision = filter.DecisionProxy
-				}
 			}
 		}
 	}
@@ -824,10 +883,11 @@ func (s *Service) parentTransport() transport.Options {
 	return transport.Options{
 		Type: s.cfg.ParentType, HTTP2Proxy: true, WSCipher: s.cfg.ParentWS,
 		TCPSCipher: s.cfg.ParentTCPS,
-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes, CABytes: s.cfg.CABytes,
 		TLSSingle: s.cfg.ParentTLSSingle, EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
 		SSHUser: s.cfg.SSHUser, SSHPass: s.cfg.SSHPass, SSHKey: s.cfg.SSHKey, SSHKeyPassphrase: s.cfg.SSHKeyPassphrase,
+		SSHKnownHosts: s.cfg.SSHKnownHosts, SSHHostKeySHA256: s.cfg.SSHHostKeySHA256,
 		Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper, Resolver: s.resolver,
 	}
 }
@@ -840,6 +900,9 @@ func (s *Service) dialViaParent(ctx context.Context, host, clientAddr, listenerA
 	endpoint, err := utils.ParseUpstreamEndpoint(upstreamAddr, "http")
 	if err != nil {
 		return nil, err
+	}
+	if endpoint.IsLuminati() {
+		return nil, errors.New("HTTP upstream luminati mode is unsupported; use a standard HTTP CONNECT upstream")
 	}
 	if endpoint.Proto != "http" && endpoint.Proto != "h2" && endpoint.Proto != "h2c" {
 		return nil, fmt.Errorf("http service requires HTTP upstream, got %s", endpoint.Proto)
@@ -890,7 +953,7 @@ func (s *Service) dialViaParent(ctx context.Context, host, clientAddr, listenerA
 		return utils.WithUpstream(h2conn, upstreamAddr), nil
 	}
 	if forwardHTTP {
-		return utils.WithHTTPForwardProxy(conn, upstreamAddr, parentAuthorization(pUser, pPass)), nil
+		return utils.WithHTTPForwardProxyOptions(conn, upstreamAddr, parentAuthorization(pUser, pPass), s.cfg.DisableProxyHost), nil
 	}
 	tunnelConn, err := httpConnectAuth(conn, host, pUser, pPass)
 	if err != nil {

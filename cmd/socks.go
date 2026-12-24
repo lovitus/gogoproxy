@@ -16,6 +16,7 @@ func init() {
 	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tcps|tls|kcp|ws|wss")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.StringArrayP("parent", "P", nil, "parent SOCKS5 address (repeatable)")
 	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tcps|tls|kcp|ssh|ws|wss")
 	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
@@ -25,6 +26,8 @@ func init() {
 	f.StringVar(sshPass, "ssh-password", "", "SSH password")
 	f.StringP("ssh-key", "S", "", "SSH private key file")
 	f.StringP("ssh-keysalt", "s", "", "SSH private key passphrase")
+	f.StringP("ssh-known-hosts", "", "", "SSH known_hosts file path for parent host key verification")
+	f.StringP("ssh-host-key-sha256", "", "", "pinned OpenSSH SHA256 host key fingerprint for SSH parent")
 	f.StringArrayP("auth", "a", nil, "user:pass auth (repeatable)")
 	f.StringP("auth-file", "F", "", "auth file")
 	f.StringP("auth-url", "", "", "API auth URL")
@@ -45,7 +48,7 @@ func init() {
 	f.StringP("control-url", "", "", "control callback URL")
 	durationSecondsFlag(f, "control-sleep", 30*time.Second, "control callback interval (bare values are seconds)")
 	f.BoolP("control-gzip", "", false, "gzip control callback POST body")
-	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight")
+	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight|batch")
 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
 	f.BoolP("lb-hashtarget", "", false, "hash load balancing by target address")
@@ -61,6 +64,7 @@ func init() {
 	f.StringP("geoip", "", "", "MaxMind MMDB file for GeoIP routing")
 	f.StringP("geosite", "", "", "GeoSite domain list file for routing")
 	f.StringP("geo-country", "", "", "ISO country code: route matching destinations via parent (e.g. CN)")
+	f.StringP("hosts", "", "", "host overrides (ip@domain,... or hosts file, supports file://, base64://, str://)")
 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key")
 	addKCPTuningFlags(f)
 	addWSCipherFlags(f, "local", "parent")
@@ -72,9 +76,11 @@ func init() {
 	f.StringP("only", "", "", "domain allow-list file")
 	f.StringP("stop-port", "", "", "port deny-list file")
 	f.BoolP("udp", "", false, "enable UDP ASSOCIATE")
-	f.IntP("udp-port", "", 0, "set a shared SOCKS5 UDP relay port (explicit 0 picks one at startup). Concurrent clients on one IP can declare distinct source ports in UDP ASSOCIATE")
+	addUDPPortFlag(f)
 	f.BoolP("udp-compat", "", false, "SOCKS5 UDP compatibility mode for non-RFC clients")
 	durationSecondsFlag(f, "udp-gc", 2*time.Minute, "SOCKS5 UDP idle timeout after outstanding datagrams finish (bare values are seconds)")
+	f.BoolP("udp-port-cache", "", false, "reuse upstream SOCKS5 UDP associations per client flow")
+	f.StringP("udp-key-rule", "", "src", "UDP association cache key rule: src|src-local")
 	f.BoolP("bind-listen", "", false, "bind outbound connection to the listener IP when possible")
 	f.StringArrayP("bind-ip", "", nil, "bind outbound IP rule ip:listen_port or ip:* (repeatable)")
 	durationSecondsFlag(f, "bind-refresh", 5*time.Second, "local interface refresh interval (bare values are seconds)")
@@ -110,6 +116,10 @@ var socksCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		rateLimit, err := mustByteRateAlias(f, "rate-limit", "limit")
 		if err != nil {
 			return err
@@ -123,6 +133,7 @@ var socksCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		udpPort, udpFixed := mustUDPPort(f)
 		cfg := svcs5.Config{
 			LocalAddrs:       locals,
 			LocalBindIPs:     mustStringSlice(f, "local-bind-ips"),
@@ -136,6 +147,7 @@ var socksCmd = &cobra.Command{
 			KeyFile:          mustStr(f, "key"),
 			CertBytes:        certBytes,
 			KeyBytes:         keyBytes,
+			CABytes:          caBytes,
 			ParentAddrs:      mustStringSlice(f, "parent"),
 			ParentType:       mustStr(f, "parent-type"),
 			ParentTLSSingle:  mustBool(f, "parent-tls-single"),
@@ -143,6 +155,8 @@ var socksCmd = &cobra.Command{
 			SSHPass:          mustStr(f, "ssh-pass"),
 			SSHKey:           mustStr(f, "ssh-key"),
 			SSHKeyPassphrase: mustStr(f, "ssh-keysalt"),
+			SSHKnownHosts:    mustStr(f, "ssh-known-hosts"),
+			SSHHostKeySHA256: mustStr(f, "ssh-host-key-sha256"),
 			AuthPairs:        mustStringSlice(f, "auth"),
 			AuthFile:         mustStr(f, "auth-file"),
 			AuthURL:          mustStr(f, "auth-url"),
@@ -164,6 +178,7 @@ var socksCmd = &cobra.Command{
 			DNSAddresses:     mustStringSlice(f, "dns-address"),
 			DNSTTL:           mustDuration(f, "dns-ttl"),
 			DNSInterface:     mustStr(f, "dns-interface"),
+			HostsFile:        mustStr(f, "hosts"),
 			LBMethod:         mustStr(f, "lb-method"),
 			LBTimeout:        lbTimeout,
 			LBRetryTime:      lbRetryTime,
@@ -192,11 +207,13 @@ var socksCmd = &cobra.Command{
 			StopFile:         mustStr(f, "stop"),
 			OnlyFile:         mustStr(f, "only"),
 			StopPortFile:     mustStr(f, "stop-port"),
-			UDPEnabled:       mustBoolOrChanged(f, "udp", "udp-port"),
-			UDPFixed:         f.Changed("udp-port"),
-			UDPPort:          mustInt(f, "udp-port"),
+			UDPEnabled:       mustBool(f, "udp") || udpFixed,
+			UDPFixed:         udpFixed,
+			UDPPort:          udpPort,
 			UDPCompat:        mustBool(f, "udp-compat"),
 			UDPIdle:          mustDuration(f, "udp-gc"),
+			UDPPortCache:     mustBool(f, "udp-port-cache"),
+			UDPKeyRule:       mustStr(f, "udp-key-rule"),
 			BindListen:       mustBool(f, "bind-listen"),
 			BindIPs:          mustStringSlice(f, "bind-ip"),
 			BindRefresh:      mustDuration(f, "bind-refresh"),

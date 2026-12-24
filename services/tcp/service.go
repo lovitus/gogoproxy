@@ -20,48 +20,51 @@ import (
 
 // Config holds parameters for the TCP proxy service.
 type Config struct {
-	LocalTLSSingle    bool
-	LocalWS, ParentWS utils.WSCipherConfig
-	LocalTCPS         utils.StreamCipherConfig
-	ParentTCPS        utils.StreamCipherConfig
-	LocalAddrs        []string
-	LocalType         string // tcp | tls
-	IsTLS             bool   // local side TLS (alternative flag)
-	CertFile          string
-	KeyFile           string
-	CertBytes         []byte
-	KeyBytes          []byte
-	ParentAddrs       []string
-	ParentType        string // tcp | tls | udp
-	EncryptKey        string
-	Compress          bool
-	LocalEncryptKey   string
-	ParentEncryptKey  string
-	LocalCompress     bool
-	ParentCompress    bool
-	KCPKey            string
-	KCPConfig         *transport.KCPConfig
-	Timeout           time.Duration
-	MaxConns          int64
-	MaxConnsRate      int64
-	RateLimit         int64
-	IPRate            int64
-	PortRate          int64
-	TrafficURL        string
-	TrafficMode       string
-	TrafficInterval   time.Duration
-	FastGlobal        bool
-	IPAllowFile       string
-	IPDenyFile        string
-	LBMethod          string
-	LBTimeout         time.Duration
-	LBRetryTime       time.Duration
-	LBOnlyHA          bool
-	BindListen        bool
-	BindIPs           []string
-	BindRefresh       time.Duration
-	Jumper            string
-	LockPort          bool
+	LocalTLSSingle       bool
+	LocalWS, ParentWS    utils.WSCipherConfig
+	LocalTCPS            utils.StreamCipherConfig
+	ParentTCPS           utils.StreamCipherConfig
+	LocalAddrs           []string
+	LocalType            string // tcp | tls
+	IsTLS                bool   // local side TLS (alternative flag)
+	CertFile             string
+	KeyFile              string
+	CertBytes            []byte
+	KeyBytes             []byte
+	CABytes              []byte
+	ParentAddrs          []string
+	ParentType           string // tcp | tls | udp
+	ParentTLSSingle      bool
+	EncryptKey           string
+	Compress             bool
+	LocalEncryptKey      string
+	ParentEncryptKey     string
+	LocalCompress        bool
+	ParentCompress       bool
+	KCPKey               string
+	KCPConfig            *transport.KCPConfig
+	Timeout              time.Duration
+	MaxConns             int64
+	MaxConnsRate         int64
+	RateLimit            int64
+	IPRate               int64
+	PortRate             int64
+	TrafficURL           string
+	TrafficMode          string
+	TrafficInterval      time.Duration
+	FastGlobal           bool
+	IPAllowFile          string
+	IPDenyFile           string
+	LBMethod             string
+	LBTimeout            time.Duration
+	LBRetryTime          time.Duration
+	LBOnlyHA             bool
+	LBDisableHealthCheck bool
+	BindListen           bool
+	BindIPs              []string
+	BindRefresh          time.Duration
+	Jumper               string
+	LockPort             bool
 }
 
 // Service implements TCP port forwarding.
@@ -115,8 +118,14 @@ func New(cfg Config) (*Service, error) {
 			method = lb.RoundRobin
 		}
 		s.balancer = lb.NewWithProbe(cfg.ParentAddrs, method, false, cfg.LBOnlyHA,
-			cfg.LBRetryTime, cfg.LBTimeout, lb.ProbeRoute{Parent: s.parentTransport(), Jumper: jumper,
-				Bind: s.bindSelector, Listeners: cfg.LocalAddrs, MirrorPort: len(cfg.LocalAddrs) > 1 && !cfg.LockPort})
+			cfg.LBRetryTime, cfg.LBTimeout, lb.ProbeRoute{
+				Parent:             s.parentTransport(),
+				Jumper:             jumper,
+				Bind:               s.bindSelector,
+				Listeners:          cfg.LocalAddrs,
+				MirrorPort:         len(cfg.LocalAddrs) > 1 && !cfg.LockPort,
+				DisableHealthCheck: cfg.LBDisableHealthCheck,
+			})
 	}
 	return s, nil
 }
@@ -156,6 +165,7 @@ func (s *Service) Start(ctx context.Context) (startErr error) {
 		KeyFile:    s.cfg.KeyFile,
 		CertBytes:  s.cfg.CertBytes,
 		KeyBytes:   s.cfg.KeyBytes,
+		CABytes:    s.cfg.CABytes,
 		EncryptKey: localKey,
 		Compress:   localCompress,
 		KCPKey:     s.cfg.KCPKey,
@@ -306,7 +316,8 @@ func (s *Service) parentTransport() transport.Options {
 	return transport.Options{
 		Type: s.cfg.ParentType, WSCipher: s.cfg.ParentWS,
 		TCPSCipher: s.cfg.ParentTCPS,
-		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes,
+		CertFile:   s.cfg.CertFile, KeyFile: s.cfg.KeyFile, CertBytes: s.cfg.CertBytes, KeyBytes: s.cfg.KeyBytes, CABytes: s.cfg.CABytes,
+		TLSSingle:  s.cfg.ParentTLSSingle,
 		EncryptKey: s.cfg.ParentEncryptKey, Compress: s.cfg.ParentCompress,
 		KCPKey: s.cfg.KCPKey, KCPConfig: s.cfg.KCPConfig, KCPSessions: &s.kcpSessions,
 		Timeout: s.cfg.Timeout, Jumper: s.cfg.Jumper,

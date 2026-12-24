@@ -649,3 +649,155 @@ func socksUDPAssociateFrom(t *testing.T, conn net.Conn, source *net.UDPAddr) []b
 	}
 	return resp
 }
+
+func TestSocksFixedUDPPortIPv6Loopback(t *testing.T) {
+	probeTCP, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback TCP unavailable: %v", err)
+	}
+	_ = probeTCP.Close()
+	probeUDP, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback UDP unavailable: %v", err)
+	}
+	udpPort := probeUDP.LocalAddr().(*net.UDPAddr).Port
+	_ = probeUDP.Close()
+
+	svc, err := New(Config{
+		LocalAddrs: []string{"[::1]:0"},
+		LocalType:  "tcp",
+		UDPPort:    udpPort,
+		Timeout:    3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	if svc.fixedUDP == nil {
+		t.Fatal("fixed UDP relay was not created")
+	}
+	bound := svc.fixedUDP.Addr().(*net.UDPAddr)
+	if !bound.IP.Equal(net.IPv6loopback) || bound.Port != udpPort {
+		t.Fatalf("fixed UDP addr = %s, want [::1]:%d", bound, udpPort)
+	}
+
+	echo, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = echo.Close() })
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := echo.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteTo(buf[:n], from)
+		}
+	}()
+	target := echo.LocalAddr().String()
+
+	control, err := net.DialTimeout("tcp6", svc.lners[0].Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	_ = control.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := control.Write([]byte{socks5Ver, 1, noAuth}); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(control, greet[:]); err != nil || greet != [2]byte{socks5Ver, noAuth} {
+		t.Fatalf("greeting = %x, err = %v", greet, err)
+	}
+	req := make([]byte, 22)
+	req[0], req[1], req[2], req[3] = socks5Ver, cmdUDPAssoc, 0, atypIPv6
+	if _, err := control.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 22)
+	if _, err := io.ReadFull(control, reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply[1] != repSuccess || reply[3] != atypIPv6 || !net.IP(reply[4:20]).Equal(net.IPv6loopback) {
+		t.Fatalf("IPv6 UDP ASSOCIATE reply = %x", reply)
+	}
+	if gotPort := int(binary.BigEndian.Uint16(reply[20:22])); gotPort != udpPort {
+		t.Fatalf("IPv6 UDP relay port = %d, want %d", gotPort, udpPort)
+	}
+
+	client, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	header, err := buildUDPHeaderTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := &net.UDPAddr{IP: net.IPv6loopback, Port: udpPort}
+	if _, err := client.WriteTo(append(header, []byte("ipv6-fixed-udp")...), relay); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(4 * time.Second))
+	buf := make([]byte, 1500)
+	n, _, err := client.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTarget, payload, err := splitUDPDatagram(buf[:n])
+	if err != nil || gotTarget != target || string(payload) != "ipv6-fixed-udp" {
+		t.Fatalf("target=%q payload=%q err=%v", gotTarget, payload, err)
+	}
+}
+
+func TestSocksUDPPortCacheAndKeyRuleValidation(t *testing.T) {
+	if svc, err := New(Config{UDPKeyRule: "bogus"}); err == nil {
+		svc.Stop()
+		t.Fatal("accepted invalid UDPKeyRule")
+	}
+	_, parentAddr := startSocksUDPService(t, Config{UDPEnabled: true})
+	_, childAddr := startSocksUDPService(t, Config{
+		ParentAddrs:  []string{parentAddr},
+		Always:       true,
+		UDPEnabled:   true,
+		UDPPortCache: true,
+		UDPKeyRule:   "src-local",
+	})
+	control := dialSocksNoAuth(t, childAddr)
+	defer control.Close()
+	relay := udpRelayAddr(t, childAddr, socksUDPAssociate(t, control))
+	target := startSocksUDPEcho(t, false)
+	client, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	header, err := buildUDPHeaderTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		want := fmt.Sprintf("cached-%d", i)
+		pkt := append(append([]byte(nil), header...), want...)
+		if _, err := client.WriteTo(pkt, relay); err != nil {
+			t.Fatal(err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(4 * time.Second))
+		buf := make([]byte, 1500)
+		n, _, err := client.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotTarget, payload, err := splitUDPDatagram(buf[:n])
+		if err != nil || gotTarget != target || string(payload) != want {
+			t.Fatalf("round %d: target=%q payload=%q err=%v", i, gotTarget, payload, err)
+		}
+	}
+}

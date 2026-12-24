@@ -1,15 +1,22 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"goproxy/internal/stunaddr"
+	"goproxy/socksudp"
+	"goproxy/utils"
 
+	"github.com/miekg/dns"
 	"github.com/pion/stun/v4"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -20,17 +27,35 @@ func init() {
 	toolsCmd.AddCommand(toolsPortCmd)
 	toolsCmd.AddCommand(toolsIPCmd)
 	toolsCmd.AddCommand(toolsNATTypeCmd)
+	toolsCmd.AddCommand(toolsS5UDPCmd)
 
-	toolsCmd.Flags().StringP("action", "a", "", "legacy action: port|ip|nattype")
+	toolsCmd.Flags().StringP("action", "a", "", "legacy action: port|ip|nattype|s5udp")
 	toolsCmd.Flags().StringP("host", "H", "", "host to check for -a port")
 	toolsCmd.Flags().IntP("port", "p", 80, "port to check for -a port")
 	toolsCmd.Flags().StringP("server", "s", "stun.voipgate.com:3478", "RFC5780 STUN server for -a nattype")
 	toolsCmd.Flags().DurationP("timeout", "t", 3*time.Second, "timeout")
+	toolsCmd.Flags().String("s5addr", "", "SOCKS5 server address ([socks5://][user:pass@]host:port) for -a s5udp")
+	toolsCmd.Flags().String("s5dns", "8.8.8.8:53", "DNS server address for -a s5udp")
+	toolsCmd.Flags().String("s5domain", "www.baidu.com", "domain to resolve for -a s5udp")
+	toolsCmd.Flags().Bool("debug", false, "enable debug logging")
+	toolsCmd.Flags().Bool("warn", false, "only log warnings and errors")
+	toolsCmd.Flags().Bool("nolog", false, "disable logging output")
+	toolsCmd.Flags().String("log", "", "log file path")
+
 	toolsPortCmd.Flags().StringP("host", "H", "", "host to check")
 	toolsPortCmd.Flags().IntP("port", "p", 80, "port to check")
 	toolsPortCmd.Flags().DurationP("timeout", "t", 3*time.Second, "timeout")
 	toolsNATTypeCmd.Flags().StringP("server", "s", "stun.voipgate.com:3478", "RFC5780 STUN server")
 	toolsNATTypeCmd.Flags().DurationP("timeout", "t", 3*time.Second, "timeout")
+
+	toolsS5UDPCmd.Flags().String("s5addr", "", "SOCKS5 server address ([socks5://][user:pass@]host:port)")
+	toolsS5UDPCmd.Flags().String("s5dns", "8.8.8.8:53", "DNS server address")
+	toolsS5UDPCmd.Flags().String("s5domain", "www.baidu.com", "domain to resolve")
+	toolsS5UDPCmd.Flags().DurationP("timeout", "t", 3*time.Second, "timeout")
+	toolsS5UDPCmd.Flags().Bool("debug", false, "enable debug logging")
+	toolsS5UDPCmd.Flags().Bool("warn", false, "only log warnings and errors")
+	toolsS5UDPCmd.Flags().Bool("nolog", false, "disable logging output")
+	toolsS5UDPCmd.Flags().String("log", "", "log file path")
 }
 
 var toolsCmd = &cobra.Command{
@@ -38,6 +63,7 @@ var toolsCmd = &cobra.Command{
 	Short: "Miscellaneous tools",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		setupLogging(cmd.Flags())
 		action, _ := cmd.Flags().GetString("action")
 		if action == "" {
 			return cmd.Help()
@@ -81,6 +107,21 @@ var toolsNATTypeCmd = &cobra.Command{
 	},
 }
 
+var toolsS5UDPCmd = &cobra.Command{
+	Use:   "s5udp",
+	Short: "Test SOCKS5 UDP relay via DNS query",
+	Args:  cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		f := cmd.Flags()
+		setupLogging(f)
+		s5addr, _ := f.GetString("s5addr")
+		s5dns, _ := f.GetString("s5dns")
+		s5domain, _ := f.GetString("s5domain")
+		timeout, _ := f.GetDuration("timeout")
+		return runToolsS5UDP(s5addr, s5dns, s5domain, timeout)
+	},
+}
+
 func runToolsAction(f *pflag.FlagSet, action string) error {
 	switch normalizeToolsAction(action) {
 	case "port":
@@ -94,6 +135,12 @@ func runToolsAction(f *pflag.FlagSet, action string) error {
 		server, _ := f.GetString("server")
 		timeout, _ := f.GetDuration("timeout")
 		return runToolsNATType(server, timeout)
+	case "s5udp":
+		s5addr, _ := f.GetString("s5addr")
+		s5dns, _ := f.GetString("s5dns")
+		s5domain, _ := f.GetString("s5domain")
+		timeout, _ := f.GetDuration("timeout")
+		return runToolsS5UDP(s5addr, s5dns, s5domain, timeout)
 	default:
 		return fmt.Errorf("unknown tools action %q", action)
 	}
@@ -107,9 +154,144 @@ func normalizeToolsAction(action string) string {
 		return "port"
 	case "ip", "outip", "out-ip":
 		return "ip"
+	case "s5udp", "s5-udp":
+		return "s5udp"
 	default:
 		return strings.ToLower(strings.TrimSpace(action))
 	}
+}
+
+func parseS5Addr(raw string) (hostPort, user, pass string, err error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", "", fmt.Errorf("tools s5udp: --s5addr is required")
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", "", "", fmt.Errorf("tools s5udp: invalid --s5addr %q: %w", raw, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "socks5" && scheme != "socks" {
+			return "", "", "", fmt.Errorf("tools s5udp: unsupported scheme %q in --s5addr", u.Scheme)
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return "", "", "", fmt.Errorf("tools s5udp: invalid --s5addr %q", raw)
+		}
+		if u.User != nil {
+			user = u.User.Username()
+			pass, _ = u.User.Password()
+		}
+		hostPort = u.Host
+	} else if at := strings.LastIndex(raw, "@"); at >= 0 {
+		auth := raw[:at]
+		hostPort = raw[at+1:]
+		if u, p, ok := strings.Cut(auth, ":"); ok {
+			user, pass = u, p
+		} else {
+			user = auth
+		}
+	} else {
+		hostPort = raw
+	}
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil || host == "" {
+		return "", "", "", fmt.Errorf("tools s5udp: invalid --s5addr %q: expected host:port", raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", "", "", fmt.Errorf("tools s5udp: invalid port in --s5addr %q", raw)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), user, pass, nil
+}
+
+func normalizeS5DNS(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("tools s5udp: --s5dns is required")
+	}
+	if host, portStr, err := net.SplitHostPort(raw); err == nil {
+		if host == "" {
+			return "", fmt.Errorf("tools s5udp: invalid --s5dns %q", raw)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("tools s5udp: invalid port in --s5dns %q", raw)
+		}
+		return net.JoinHostPort(host, strconv.Itoa(port)), nil
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+	if host == "" {
+		return "", fmt.Errorf("tools s5udp: invalid --s5dns %q", raw)
+	}
+	return net.JoinHostPort(host, "53"), nil
+}
+
+func runToolsS5UDP(s5addr, s5dns, s5domain string, timeout time.Duration) error {
+	return runToolsS5UDPTo(context.Background(), os.Stdout, s5addr, s5dns, s5domain, timeout)
+}
+
+func runToolsS5UDPTo(ctx context.Context, out io.Writer, s5addr, s5dns, s5domain string, timeout time.Duration) error {
+	hostPort, user, pass, err := parseS5Addr(s5addr)
+	if err != nil {
+		return err
+	}
+	dnsAddr, err := normalizeS5DNS(s5dns)
+	if err != nil {
+		return err
+	}
+	s5domain = strings.TrimSpace(s5domain)
+	if s5domain == "" {
+		return fmt.Errorf("tools s5udp: --s5domain is required")
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	assoc, err := socksudp.DialAssociationAuthWithDialer(ctx, hostPort, user, pass, timeout, &net.Dialer{Timeout: timeout})
+	if err != nil {
+		return fmt.Errorf("tools s5udp: associate %s: %w", hostPort, err)
+	}
+	defer assoc.Close()
+	utils.Info("proxies socks5 udp on %s", assoc.RemoteAddr())
+
+	query := new(dns.Msg)
+	query.SetQuestion(dns.Fqdn(s5domain), dns.TypeA)
+	query.RecursionDesired = true
+	packed, err := query.Pack()
+	if err != nil {
+		return fmt.Errorf("tools s5udp: pack dns query: %w", err)
+	}
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := assoc.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("tools s5udp: set deadline: %w", err)
+	}
+	if _, err := assoc.WriteTo(packed, dnsAddr); err != nil {
+		return fmt.Errorf("tools s5udp: send query to %s: %w", dnsAddr, err)
+	}
+	buf := make([]byte, 65535)
+	n, _, err := assoc.ReadFrom(buf)
+	if err != nil {
+		return fmt.Errorf("tools s5udp: read reply from %s: %w", dnsAddr, err)
+	}
+	var reply dns.Msg
+	if err := reply.Unpack(buf[:n]); err != nil {
+		return fmt.Errorf("tools s5udp: unpack dns reply: %w", err)
+	}
+	if reply.Id != query.Id {
+		return fmt.Errorf("tools s5udp: unexpected dns transaction id %d (want %d)", reply.Id, query.Id)
+	}
+	if reply.Rcode != dns.RcodeSuccess || len(reply.Answer) == 0 {
+		return fmt.Errorf("tools s5udp: dns query for %s failed: rcode=%s answers=%d", s5domain, dns.RcodeToString[reply.Rcode], len(reply.Answer))
+	}
+	for _, rr := range reply.Answer {
+		fmt.Fprintln(out, rr.String())
+	}
+	return nil
 }
 
 func runToolsPort(host string, port int, timeout time.Duration) error {

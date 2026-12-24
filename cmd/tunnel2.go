@@ -16,6 +16,7 @@ func init() {
 	f.StringP("local-type", "t", "tls", "local protocol: tcp|tls|kcp")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
@@ -52,23 +53,28 @@ var tbridgeCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun2.BridgeConfig{
-			ListenAddr:  mustStr(f, "local"),
-			LocalType:   mustStr(f, "local-type"),
+			ListenAddr:     mustStr(f, "local"),
+			LocalType:      mustStr(f, "local-type"),
 			LocalTLSSingle: mustBool(f, "local-tls-single"),
-			CertFile:    mustStr(f, "cert"),
-			KeyFile:     mustStr(f, "key"),
-			CertBytes:   certBytes,
-			KeyBytes:    keyBytes,
-			Timeout:     mustDuration(f, "timeout"),
-			EncryptKey:  mustStr(f, "encrypt-key"),
-			Compress:    mustBoolAlias(f, "compress", "c"),
-			KCPKey:      mustStr(f, "kcp-key"),
-			KCPConfig:   mustKCPConfig(f),
-			IPAllowFile: mustStr(f, "ip-allow"),
-			IPDenyFile:  mustStr(f, "ip-deny"),
-			ClientKeys:  mustStringSlice(f, "client-keys"),
-			P2P:         mustBool(f, "p2p"),
+			CertFile:       mustStr(f, "cert"),
+			KeyFile:        mustStr(f, "key"),
+			CertBytes:      certBytes,
+			KeyBytes:       keyBytes,
+			CABytes:        caBytes,
+			Timeout:        mustDuration(f, "timeout"),
+			EncryptKey:     mustStr(f, "encrypt-key"),
+			Compress:       mustBoolAlias(f, "compress", "c"),
+			KCPKey:         mustStr(f, "kcp-key"),
+			KCPConfig:      mustKCPConfig(f),
+			IPAllowFile:    mustStr(f, "ip-allow"),
+			IPDenyFile:     mustStr(f, "ip-deny"),
+			ClientKeys:     mustStringSlice(f, "client-keys"),
+			P2P:            mustBool(f, "p2p"),
 		}
 		svc, err := svctun2.NewBridge(cfg)
 		if err != nil {
@@ -86,13 +92,15 @@ func init() {
 	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.StringArrayP("route", "r", nil, "route: listenAddr@targetAddr (repeatable)")
 	f.StringArrayP("http-host", "", nil, "override HTTP Host header: host[:port]@listen_port (repeatable)")
+	f.StringP("server-id", "", "", "fixed mapping ID (random if empty)")
 	f.StringP("key-name", "k", "default", "key to match client")
 	f.StringP("k", "", "", "alias for --key-name")
 	f.BoolP("udp", "u", false, "UDP mode")
 	f.BoolP("p2p", "", false, "prefer P2P routes and fall back to bridge relay")
-	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "t", "timeout (bare values are milliseconds)")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
 	f.BoolP("c", "", false, "alias for --compress")
@@ -127,6 +135,10 @@ var tserverCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun2.ServerConfig{
 			BridgeAddr:  mustStr(f, "parent"),
 			ParentType:  mustStr(f, "parent-type"),
@@ -134,7 +146,9 @@ var tserverCmd = &cobra.Command{
 			KeyFile:     mustStr(f, "key"),
 			CertBytes:   certBytes,
 			KeyBytes:    keyBytes,
+			CABytes:     caBytes,
 			Key:         mustStrAlias(f, "key-name", "k"),
+			ServerID:    mustStr(f, "server-id"),
 			Rules:       mustStringSlice(f, "route"),
 			HTTPHosts:   mustStringSlice(f, "http-host"),
 			IsUDP:       mustBool(f, "udp"),
@@ -164,11 +178,12 @@ func init() {
 	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.StringP("key-name", "k", "default", "key to match server")
 	f.StringP("k", "", "", "alias for --key-name")
 	f.BoolP("udp", "u", false, "UDP mode")
 	f.BoolP("p2p", "", false, "enable P2P mode when available")
-	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "t", "timeout (bare values are milliseconds)")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
 	f.BoolP("c", "", false, "alias for --compress")
@@ -201,6 +216,10 @@ var tclientCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun2.ClientConfig{
 			BridgeAddr: mustStr(f, "parent"),
 			ParentType: mustStr(f, "parent-type"),
@@ -208,6 +227,7 @@ var tclientCmd = &cobra.Command{
 			KeyFile:    mustStr(f, "key"),
 			CertBytes:  certBytes,
 			KeyBytes:   keyBytes,
+			CABytes:    caBytes,
 			Key:        mustStrAlias(f, "key-name", "k"),
 			IsUDP:      mustBool(f, "udp"),
 			P2P:        mustBool(f, "p2p"),

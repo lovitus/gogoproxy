@@ -34,7 +34,7 @@ func (b *proxyTrailerBody) Read(p []byte) (int, error) {
 }
 
 func removeHopHeaders(h http.Header) []string {
-	remove := []string{"Connection", "Proxy-Connection", "Proxy-Authorization", "Proxy-Authenticate", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
+	remove := []string{"Connection", "Proxy-Connection", "Proxy-Authorization", "Proxy-Authenticate", "Proxy-Host", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
 	for _, value := range h.Values("Connection") {
 		for name := range strings.SplitSeq(value, ",") {
 			remove = append(remove, strings.TrimSpace(name))
@@ -116,6 +116,15 @@ func ForwardHTTPRequest(ctx context.Context, client, origin net.Conn, req *http.
 		req.URL.Scheme = "http"
 		if parent.authorization != "" {
 			req.Header.Set("Proxy-Authorization", parent.authorization)
+		}
+		if !parent.disableProxyHost {
+			proxyHost := req.Host
+			if proxyHost == "" && req.URL != nil {
+				proxyHost = req.URL.Host
+			}
+			if proxyHost != "" {
+				req.Header.Set("Proxy-Host", proxyHost)
+			}
 		}
 		writeRequest = req.WriteProxy
 	}

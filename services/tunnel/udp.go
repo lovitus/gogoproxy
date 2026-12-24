@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"goproxy/transport"
 	"goproxy/utils"
 )
 
@@ -57,8 +58,14 @@ func (s *Server) serveUDPRule(ctx context.Context, pool *bridgePool, route utils
 func (s *Server) openUDPStream(ctx context.Context, pool *bridgePool, route utils.TunnelRoute) (net.Conn, error) {
 	if s.p2pEnabled(route) {
 		direct, err := s.openP2PConn(ctx, pool, "udp", route)
-		if err == nil || s.cfg.P2POnly {
-			return direct, err
+		if err == nil {
+			if s.cfg.Compress {
+				return transport.SnappyStream(direct), nil
+			}
+			return direct, nil
+		}
+		if s.cfg.P2POnly {
+			return nil, err
 		}
 	}
 	stream, err := pool.open(ctx)
@@ -69,6 +76,10 @@ func (s *Server) openUDPStream(ctx context.Context, pool *bridgePool, route util
 	if err := writeStreamHeader(stream, "udp", route.TargetAddr, pool.serverID); err != nil {
 		_ = stream.Close()
 		return nil, err
+	}
+	_ = stream.SetWriteDeadline(time.Time{})
+	if s.cfg.Compress {
+		return transport.SnappyStream(stream), nil
 	}
 	return stream, nil
 }

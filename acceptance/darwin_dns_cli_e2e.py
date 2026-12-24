@@ -53,12 +53,14 @@ def fixture_answer(query, question, kind, record):
 
 def loopback_policy(tcp_peer, *, bind_port, wildcard=False, udp_peer=None):
     # Seatbelt checks listen/bind against the local endpoint. Only the wildcard
-    # listener needs ANY, on one port; --ip-allow also restricts its DNS clients.
+    # listener needs ANY on bind; restrict network-inbound to loopback peers
+    # because the pinned free v15.2 DNS binary does not accept --ip-allow.
     host = "*" if wildcard else "localhost"
     policy = f"""(version 1)
 (allow default)
 (deny network*)
-(allow network-bind network-inbound (local ip "{host}:{bind_port}"))
+(allow network-bind (local ip "{host}:{bind_port}"))
+(allow network-inbound (local ip "{host}:{bind_port}") (remote ip "localhost:*"))
 (allow network-outbound (remote tcp "localhost:{tcp_peer}"))
 """
     if udp_peer is not None:
@@ -295,8 +297,9 @@ async def wire_case(binary, role, bind, parent_port, origin_port, origin, work):
         entry = (LOOPBACK, port)
         args = ["dns", "-p", f"{bind}:{port}", "-S", "http", "-T", "tcp", "-P", f"{LOOPBACK}:{parent_port}",
                 "-q", f"{LOOPBACK}#{origin_port}", "--default", "proxy", "--timeout", str(TIMEOUT_MS),
-                "--forward", str(rules), "--ip-allow", str(Path(work) / "client.allow"),
-                "-f", str(rules.with_suffix(".cache"))]
+                "--forward", str(rules), "-f", str(rules.with_suffix(".cache"))]
+        if role == "candidate":
+            args.extend(["--ip-allow", str(Path(work) / "client.allow")])
         address = rb"(?:0\.0\.0\.0|\[::\])?" if wildcard else rb"127\.0\.0\.1"
         ready = re.compile(rb"(?:dns proxy listening on |dns server on udp )" + address + fr":{port}\b".encode(), re.I)
         policy = loopback_policy(parent_port, bind_port=port, wildcard=wildcard, udp_peer=client.getsockname()[1])

@@ -41,17 +41,18 @@ func (forward ExchangeFunc) WithTotalRate(total *utils.ByteRateLimiter) Exchange
 }
 
 type association struct {
-	clientIP string
-	udpAddr  string
-	relayIP  netip.Addr
-	exchange ExchangeFunc
-	traffic  Traffic
-	ctx      context.Context
-	cancel   context.CancelFunc
-	active   atomic.Bool
-	last     time.Time // protected by Relay.mu, along with inFlight and udpAddr
-	inFlight int
-	sendMu   sync.Mutex
+	clientIP   string
+	udpAddr    string
+	seenPacket bool
+	relayIP    netip.Addr
+	exchange   ExchangeFunc
+	traffic    Traffic
+	ctx        context.Context
+	cancel     context.CancelFunc
+	active     atomic.Bool
+	last       time.Time // protected by Relay.mu, along with inFlight, udpAddr, and seenPacket
+	inFlight   int
+	sendMu     sync.Mutex
 }
 
 // Relay owns one UDP socket which can be shared by multiple TCP associations.
@@ -295,24 +296,30 @@ func (r *Relay) WaitControl(ctx context.Context, conn net.Conn, id uint64, idle 
 	}
 }
 
+// cancelAssociations cancels all currently registered associations.
+func (r *Relay) cancelAssociations() {
+	r.mu.Lock()
+	for _, a := range r.assocs {
+		a.cancel()
+	}
+	r.mu.Unlock()
+}
+
 // Serve dispatches packets to the association identified by source address.
 func (r *Relay) Serve(ctx context.Context) error {
 	var workers sync.WaitGroup
 	defer workers.Wait()
+	stopServe := context.AfterFunc(ctx, func() {
+		_ = r.conn.SetReadDeadline(time.Now())
+		r.cancelAssociations()
+	})
+	defer stopServe()
 	buf := make([]byte, 65535)
 	for ctx.Err() == nil {
-		if err := r.conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-			return err
-		}
 		n, clientAddr, err := r.conn.ReadFrom(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
-			}
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
 			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
@@ -339,6 +346,7 @@ func (r *Relay) Serve(ctx context.Context) error {
 			continue
 		}
 		a.udpAddr = clientAddr.String()
+		a.seenPacket = true
 		a.inFlight++
 		a.last = time.Now()
 		r.mu.Unlock()
@@ -360,14 +368,20 @@ func (r *Relay) Serve(ctx context.Context) error {
 func (r *Relay) selectAssociationLocked(clientAddr net.Addr, ingress netip.Addr) *association {
 	key := clientAddr.String()
 	ip := addrIP(clientAddr)
-	var exact, candidate *association
+	var exact, candidate, sole *association
 	ambiguous := false
+	soleAmbiguous := false
 	for _, a := range r.assocs {
 		if !a.active.Load() || a.clientIP != ip {
 			continue
 		}
 		if ingress.IsValid() && a.relayIP.IsValid() && a.relayIP != ingress {
 			continue
+		}
+		if sole != nil {
+			soleAmbiguous = true
+		} else {
+			sole = a
 		}
 		switch {
 		case a.udpAddr == key:
@@ -386,22 +400,33 @@ func (r *Relay) selectAssociationLocked(clientAddr net.Addr, ingress netip.Addr)
 	if ambiguous {
 		return nil
 	}
-	return candidate
+	if candidate != nil {
+		return candidate
+	}
+	// When a client has a single active association on this IP/ingress that has
+	// not yet received any datagram, learn its actual UDP source port even if
+	// UDP ASSOCIATE carried a non-zero target/NAT port (e.g. goproxy v15.2 tools -a s5udp).
+	if !soleAmbiguous && sole != nil && !sole.seenPacket {
+		return sole
+	}
+	return nil
+}
+
+var udpPacketPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
 }
 
 func (r *Relay) exchange(ctx context.Context, a *association, clientAddr net.Addr, target string, payload []byte) {
 	if a == nil || !a.active.Load() || a.exchange == nil {
 		return
 	}
-	exchangeCtx, cancel := context.WithCancel(ctx)
-	stopAssociationCancel := context.AfterFunc(a.ctx, cancel)
-	defer func() {
-		stopAssociationCancel()
-		cancel()
-	}()
-	if a.ctx.Err() != nil || exchangeCtx.Err() != nil {
+	if ctx.Err() != nil || a.ctx.Err() != nil {
 		return
 	}
+	exchangeCtx := a.ctx
 	local := r.conn.LocalAddr()
 	if path, ok := clientAddr.(utils.UDPPacketAddr); ok && a.traffic.URL != "" {
 		local = path.LocalAddr()
@@ -413,22 +438,31 @@ func (r *Relay) exchange(ctx context.Context, a *association, clientAddr net.Add
 	if err != nil {
 		return
 	}
-	header, err := BuildHeader(responseTarget)
+	bufPtr := udpPacketPool.Get().(*[]byte)
+	packet, err := appendHeader((*bufPtr)[:0], responseTarget)
 	if err != nil {
+		if cap(*bufPtr) <= 4096 {
+			udpPacketPool.Put(bufPtr)
+		}
 		return
 	}
-	if len(header)+len(response) > maxUDPPayloadSize {
+	if len(packet)+len(response) > maxUDPPayloadSize {
+		if cap(packet) <= 4096 {
+			*bufPtr = packet[:0]
+			udpPacketPool.Put(bufPtr)
+		}
 		return
 	}
-	packet := make([]byte, 0, len(header)+len(response))
-	packet = append(packet, header...)
 	packet = append(packet, response...)
+	defer func() {
+		if cap(packet) <= 4096 {
+			*bufPtr = packet[:0]
+			udpPacketPool.Put(bufPtr)
+		}
+	}()
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
-	if exchangeCtx.Err() != nil || !a.active.Load() {
-		return
-	}
-	if err := r.conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+	if ctx.Err() != nil || exchangeCtx.Err() != nil || !a.active.Load() {
 		return
 	}
 	if n, err := r.conn.WriteTo(packet, clientAddr); err == nil && n == len(packet) {
@@ -456,14 +490,24 @@ func SplitDatagram(data []byte) (string, []byte, error) {
 		if len(data) < off+4+2 {
 			return "", nil, io.ErrUnexpectedEOF
 		}
-		host = net.IP(data[off : off+4]).String()
-		off += 4
+		port := binary.BigEndian.Uint16(data[off+4 : off+6])
+		if port == 0 {
+			return "", nil, fmt.Errorf("invalid socks5 UDP target port 0")
+		}
+		var a4 [4]byte
+		copy(a4[:], data[off:off+4])
+		return netip.AddrPortFrom(netip.AddrFrom4(a4), port).String(), data[off+6:], nil
 	case 0x04:
 		if len(data) < off+16+2 {
 			return "", nil, io.ErrUnexpectedEOF
 		}
-		host = net.IP(data[off : off+16]).String()
-		off += 16
+		port := binary.BigEndian.Uint16(data[off+16 : off+18])
+		if port == 0 {
+			return "", nil, fmt.Errorf("invalid socks5 UDP target port 0")
+		}
+		var a16 [16]byte
+		copy(a16[:], data[off:off+16])
+		return netip.AddrPortFrom(netip.AddrFrom16(a16), port).String(), data[off+18:], nil
 	case 0x03:
 		if len(data) < off+1 {
 			return "", nil, io.ErrUnexpectedEOF
@@ -488,6 +532,10 @@ func SplitDatagram(data []byte) (string, []byte, error) {
 
 // BuildHeader creates an RFC 1928 UDP header for target.
 func BuildHeader(target string) ([]byte, error) {
+	return appendHeader(make([]byte, 0, 22), target)
+}
+
+func appendHeader(dst []byte, target string) ([]byte, error) {
 	host, portText, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
@@ -496,23 +544,24 @@ func BuildHeader(target string) ([]byte, error) {
 	if err != nil || port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid UDP target port %q", portText)
 	}
-	header := []byte{0, 0, 0}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			header = append(header, 0x01)
-			header = append(header, ip4...)
+	dst = append(dst, 0, 0, 0)
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		ip = ip.Unmap()
+		if ip.Is4() {
+			dst = append(dst, 0x01)
+			a4 := ip.As4()
+			dst = append(dst, a4[:]...)
 		} else {
-			header = append(header, 0x04)
-			header = append(header, ip.To16()...)
+			dst = append(dst, 0x04)
+			a16 := ip.As16()
+			dst = append(dst, a16[:]...)
 		}
 	} else {
 		if len(host) == 0 || len(host) > 255 {
 			return nil, fmt.Errorf("invalid UDP target host length")
 		}
-		header = append(header, 0x03, byte(len(host)))
-		header = append(header, host...)
+		dst = append(dst, 0x03, byte(len(host)))
+		dst = append(dst, host...)
 	}
-	portBytes := make([]byte, 2)
-	binary.BigEndian.PutUint16(portBytes, uint16(port))
-	return append(header, portBytes...), nil
+	return append(dst, byte(port>>8), byte(port)), nil
 }

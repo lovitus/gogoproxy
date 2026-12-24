@@ -11,13 +11,14 @@ import (
 func init() {
 	rootCmd.AddCommand(bridgeCmd)
 	f := bridgeCmd.Flags()
-	addWSCipherFlags(f, "local")
+	addTunnelCipherFlags(f, "local")
 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
 	f.StringP("local", "p", ":33080", "bridge listen address")
-	f.StringP("local-type", "t", "tls", "local protocol: tcp|tls|kcp")
+	f.StringP("local-type", "t", "tls", "local protocol: tcp|tcps|tls|kcp|ws|wss")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
-	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
+	addTLSCAFlag(f)
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "i", "timeout (bare values are milliseconds)")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
 	f.BoolP("c", "", false, "alias for --compress")
@@ -54,25 +55,31 @@ var bridgeCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun.BridgeConfig{
-			ListenAddr:  mustStr(f, "local"),
-			LocalType:   mustStr(f, "local-type"),
+			ListenAddr:     mustStr(f, "local"),
+			LocalType:      mustStr(f, "local-type"),
 			LocalTLSSingle: mustBool(f, "local-tls-single"),
-			LocalWS:     wsCipherFlags(f, "local"),
-			CertFile:    mustStr(f, "cert"),
-			KeyFile:     mustStr(f, "key"),
-			CertBytes:   certBytes,
-			KeyBytes:    keyBytes,
-			Timeout:     mustDuration(f, "timeout"),
-			EncryptKey:  mustStr(f, "encrypt-key"),
-			Compress:    mustBoolAlias(f, "compress", "c"),
-			KCPKey:      mustStr(f, "kcp-key"),
-			KCPConfig:   mustKCPConfig(f),
-			IPAllowFile: mustStr(f, "ip-allow"),
-			IPDenyFile:  mustStr(f, "ip-deny"),
-			ClientKeys:  mustStringSlice(f, "client-keys"),
-			P2P:         mustBool(f, "p2p"),
-			P2PPort:     mustStr(f, "p2p-port"),
+			LocalWS:        tunnelWSCipherFlags(f, "local"),
+			LocalTCPS:      tunnelTCPSCipherFlags(f),
+			CertFile:       mustStr(f, "cert"),
+			KeyFile:        mustStr(f, "key"),
+			CertBytes:      certBytes,
+			KeyBytes:       keyBytes,
+			CABytes:        caBytes,
+			Timeout:        mustDuration(f, "timeout"),
+			EncryptKey:     mustStr(f, "encrypt-key"),
+			Compress:       mustBoolAlias(f, "compress", "c"),
+			KCPKey:         mustStr(f, "kcp-key"),
+			KCPConfig:      mustKCPConfig(f),
+			IPAllowFile:    mustStr(f, "ip-allow"),
+			IPDenyFile:     mustStr(f, "ip-deny"),
+			ClientKeys:     mustStringSlice(f, "client-keys"),
+			P2P:            mustBool(f, "p2p"),
+			P2PPort:        mustStr(f, "p2p-port"),
 		}
 		svc, err := svctun.NewBridge(cfg)
 		if err != nil {
@@ -85,13 +92,14 @@ var bridgeCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(serverCmd)
 	f := serverCmd.Flags()
-	addWSCipherFlags(f, "parent")
+	addTunnelCipherFlags(f, "parent")
 	f.StringP("bridge", "P", "", "bridge host:port (:port uses IPv4 loopback)")
 	f.String("parent", "", "bridge address (alias for --bridge)")
 	f.IntP("session-count", "n", 10, "number of multiplexed connections to the bridge")
-	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
+	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tcps|tls|kcp|ws|wss")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.StringArrayP("route", "r", nil, "route rules: listenAddr@targetAddr (repeatable)")
 	f.StringArrayP("http-host", "", nil, "override HTTP Host header: host[:port]@listen_port (repeatable)")
 	f.StringP("server-id", "", "", "fixed ProxyAdmin mapping ID for traffic accounting (automatic IDs can isolate concurrent P2P targets)")
@@ -102,7 +110,7 @@ func init() {
 	f.String("p2p-port", "", "UDP discovery port on the bridge (defaults to the bridge port)")
 	f.Int("p2p-retry", 0, "number of additional direct connection attempts before bridge relay")
 	f.String("p2p-key-file", "", "file containing the shared 16-byte AES key for direct streams (default derives from --kcp-key)")
-	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "i", "timeout (bare values are milliseconds)")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
 	f.BoolP("c", "", false, "alias for --compress")
@@ -137,32 +145,38 @@ var serverCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun.ServerConfig{
-			BridgeAddr:  mustStrAlias(f, "bridge", "parent"),
-			ParentType:  mustStr(f, "parent-type"),
-			ParentWS:    wsCipherFlags(f, "parent"),
-			CertFile:    mustStr(f, "cert"),
-			KeyFile:     mustStr(f, "key"),
-			CertBytes:   certBytes,
-			KeyBytes:    keyBytes,
-			Key:         mustStrAlias(f, "key-name", "k"),
-			ServerID:    mustStr(f, "server-id"),
+			BridgeAddr:   mustStrAlias(f, "bridge", "parent"),
+			ParentType:   mustStr(f, "parent-type"),
+			ParentWS:     tunnelWSCipherFlags(f, "parent"),
+			ParentTCPS:   tunnelTCPSCipherFlags(f),
+			CertFile:     mustStr(f, "cert"),
+			KeyFile:      mustStr(f, "key"),
+			CertBytes:    certBytes,
+			KeyBytes:     keyBytes,
+			CABytes:      caBytes,
+			Key:          mustStrAlias(f, "key-name", "k"),
+			ServerID:     mustStr(f, "server-id"),
 			SessionCount: mustInt(f, "session-count"),
-			Rules:       mustStringSlice(f, "route"),
-			HTTPHosts:   mustStringSlice(f, "http-host"),
-			DefaultUDP:  mustBool(f, "udp"),
-			P2P:         mustBool(f, "p2p"),
-			P2PPort:     mustStr(f, "p2p-port"),
-			P2PKeyFile:  mustStr(f, "p2p-key-file"),
-			P2PRetry:    mustInt(f, "p2p-retry"),
-			Timeout:     mustDuration(f, "timeout"),
-			EncryptKey:  mustStr(f, "encrypt-key"),
-			Compress:    mustBoolAlias(f, "compress", "c"),
-			KCPKey:      mustStr(f, "kcp-key"),
-			KCPConfig:   mustKCPConfig(f),
-			Jumper:      mustStr(f, "jumper"),
-			IPAllowFile: mustStr(f, "ip-allow"),
-			IPDenyFile:  mustStr(f, "ip-deny"),
+			Rules:        mustStringSlice(f, "route"),
+			HTTPHosts:    mustStringSlice(f, "http-host"),
+			DefaultUDP:   mustBool(f, "udp"),
+			P2P:          mustBool(f, "p2p"),
+			P2PPort:      mustStr(f, "p2p-port"),
+			P2PKeyFile:   mustStr(f, "p2p-key-file"),
+			P2PRetry:     mustInt(f, "p2p-retry"),
+			Timeout:      mustDuration(f, "timeout"),
+			EncryptKey:   mustStr(f, "encrypt-key"),
+			Compress:     mustBoolAlias(f, "compress", "c"),
+			KCPKey:       mustStr(f, "kcp-key"),
+			KCPConfig:    mustKCPConfig(f),
+			Jumper:       mustStr(f, "jumper"),
+			IPAllowFile:  mustStr(f, "ip-allow"),
+			IPDenyFile:   mustStr(f, "ip-deny"),
 		}
 		svc, err := svctun.NewServer(cfg)
 		if err != nil {
@@ -175,19 +189,20 @@ var serverCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(clientCmd)
 	f := clientCmd.Flags()
-	addWSCipherFlags(f, "parent")
+	addTunnelCipherFlags(f, "parent")
 	f.StringP("bridge", "P", "", "bridge host:port (:port uses IPv4 loopback)")
 	f.String("parent", "", "bridge address (alias for --bridge)")
 	f.IntP("session-count", "n", 10, "bridge registrations; across registrations direct stream reuse requires a peer that identifies its streams")
-	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tls|kcp")
+	f.StringP("parent-type", "T", "tls", "parent protocol: tcp|tcps|tls|kcp|ws|wss")
 	f.StringP("cert", "C", "proxy.crt", "TLS cert")
 	f.StringP("key", "K", "proxy.key", "TLS key")
+	addTLSCAFlag(f)
 	f.StringP("key-name", "k", "default", "key to match server")
 	f.StringP("k", "", "", "alias for --key-name")
 	f.BoolP("p2p", "", false, "enable P2P mode when available")
 	f.String("p2p-port", "", "UDP discovery port on the bridge (defaults to the bridge port)")
 	f.String("p2p-key-file", "", "file containing the shared 16-byte AES key for direct streams (default derives from --kcp-key)")
-	durationMillisFlag(f, "timeout", 10*time.Second, "timeout")
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "i", "timeout (bare values are milliseconds)")
 	f.StringP("encrypt-key", "e", "", "AES key")
 	f.BoolP("compress", "c", false, "compress")
 	f.BoolP("c", "", false, "alias for --compress")
@@ -220,25 +235,31 @@ var clientCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		cfg := svctun.ClientConfig{
-			BridgeAddr: mustStrAlias(f, "bridge", "parent"),
-			ParentType: mustStr(f, "parent-type"),
-			ParentWS:   wsCipherFlags(f, "parent"),
-			CertFile:   mustStr(f, "cert"),
-			KeyFile:    mustStr(f, "key"),
-			CertBytes:  certBytes,
-			KeyBytes:   keyBytes,
-			Key:        mustStrAlias(f, "key-name", "k"),
+			BridgeAddr:   mustStrAlias(f, "bridge", "parent"),
+			ParentType:   mustStr(f, "parent-type"),
+			ParentWS:     tunnelWSCipherFlags(f, "parent"),
+			ParentTCPS:   tunnelTCPSCipherFlags(f),
+			CertFile:     mustStr(f, "cert"),
+			KeyFile:      mustStr(f, "key"),
+			CertBytes:    certBytes,
+			KeyBytes:     keyBytes,
+			CABytes:      caBytes,
+			Key:          mustStrAlias(f, "key-name", "k"),
 			SessionCount: mustInt(f, "session-count"),
-			Timeout:    mustDuration(f, "timeout"),
-			EncryptKey: mustStr(f, "encrypt-key"),
-			Compress:   mustBoolAlias(f, "compress", "c"),
-			KCPKey:     mustStr(f, "kcp-key"),
-			KCPConfig:  mustKCPConfig(f),
-			Jumper:     mustStr(f, "jumper"),
-			P2P:        mustBool(f, "p2p"),
-			P2PPort:    mustStr(f, "p2p-port"),
-			P2PKeyFile: mustStr(f, "p2p-key-file"),
+			Timeout:      mustDuration(f, "timeout"),
+			EncryptKey:   mustStr(f, "encrypt-key"),
+			Compress:     mustBoolAlias(f, "compress", "c"),
+			KCPKey:       mustStr(f, "kcp-key"),
+			KCPConfig:    mustKCPConfig(f),
+			Jumper:       mustStr(f, "jumper"),
+			P2P:          mustBool(f, "p2p"),
+			P2PPort:      mustStr(f, "p2p-port"),
+			P2PKeyFile:   mustStr(f, "p2p-key-file"),
 		}
 		svc, err := svctun.NewClient(cfg)
 		if err != nil {

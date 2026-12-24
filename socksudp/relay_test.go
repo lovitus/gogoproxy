@@ -171,6 +171,32 @@ func TestRelayRequiresUniqueDatagramOwner(t *testing.T) {
 	}
 }
 
+func TestRelayLearnsSourcePortForSoleUnseenAssociation(t *testing.T) {
+	relay := startLoopbackRelay(t, false)
+	peer := loopbackDatagramPeer(t)
+	other := loopbackDatagramPeer(t)
+
+	// Mimic goproxy v15.2 `tools -a s5udp`, which passes the remote DNS port in
+	// UDP ASSOCIATE instead of its own local UDP port.
+	relay.Register(peer.LocalAddr(), "127.0.0.1:5353", func(_ context.Context, target string, p []byte) (string, []byte, error) {
+		return target, append([]byte("learned/"), p...), nil
+	})
+
+	sendRelayPayload(t, peer, relay.Addr(), "first")
+	readRelayPayload(t, peer, relay.Addr(), "learned/first")
+	sendRelayPayload(t, peer, relay.Addr(), "second")
+	readRelayPayload(t, peer, relay.Addr(), "learned/second")
+
+	// Once the source port is learned, a different port on the same IP must not
+	// hijack the association in non-compat mode.
+	sendRelayPayload(t, other, relay.Addr(), "hijack")
+	_ = other.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var buf [128]byte
+	if n, _, err := other.ReadFrom(buf[:]); err == nil {
+		t.Fatalf("unexpected reply of %d bytes to different client port", n)
+	}
+}
+
 func TestRelayPendingDatagramSurvivesIdle(t *testing.T) {
 	const idle = 150 * time.Millisecond
 	for _, end := range []string{"idle after delivery", "control EOF", "control context canceled"} {

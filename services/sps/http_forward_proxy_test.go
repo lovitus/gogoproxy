@@ -241,3 +241,56 @@ func TestSPSHTTPForwardProxyRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestSPSHTTPForwardProxyHostHeader(t *testing.T) {
+	const authority = "origin.example.test:8080"
+	for _, tc := range []struct {
+		name             string
+		useParent        bool
+		disableProxyHost bool
+		wantHeader       string
+	}{
+		{"parent-default-sends-proxy-host", true, false, authority},
+		{"parent-disabled-omits-proxy-host", true, true, ""},
+		{"direct-origin-never-receives-proxy-host", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan []string, 1)
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen <- append([]string(nil), r.Header.Values("Proxy-Host")...)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "ok")
+			}))
+			t.Cleanup(peer.Close)
+
+			cfg := Config{DisableProxyHost: tc.disableProxyHost}
+			host := peer.Listener.Addr().String()
+			if tc.useParent {
+				cfg.ParentAddrs = []string{peer.URL}
+				cfg.ParentProto = "http"
+				host = authority
+			}
+			_, addr := startSPSTestService(t, cfg)
+			conn := cascadeDial(t, addr)
+			if _, err := fmt.Fprintf(conn, "GET http://%s/check HTTP/1.1\r\nHost: %s\r\nProxy-Host: spoof.test\r\n\r\n", host, host); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			got := <-seen
+			if tc.wantHeader == "" {
+				if len(got) != 0 {
+					t.Fatalf("Proxy-Host = %v, want absent", got)
+				}
+			} else if len(got) != 1 || got[0] != tc.wantHeader {
+				t.Fatalf("Proxy-Host = %v, want [%q]", got, tc.wantHeader)
+			}
+		})
+	}
+}

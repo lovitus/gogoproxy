@@ -14,6 +14,7 @@ import (
 )
 
 const defaultKCPKey = "secrect"
+const defaultTunnelTCPSPassword = "snail007's_goproxy"
 const jumperHelp = "proxy for tcp, tls, ws, wss, h2 or h2c parents (http://, https://, socks5://, socks5s://, ss://)"
 const udpJumperHelp = jumperHelp + ". UDP forwarding requires a SOCKS5 UDP relay or Shadowsocks UDP."
 const localBindIPsHelp = "additional local IP for TCP proxy-loop detection, e.g. a public NAT address (repeatable)"
@@ -40,6 +41,78 @@ func addWSCipherFlags(f *pflag.FlagSet, sides ...string) {
 		f.String(side+"-ws-method", transport.DefaultWSMethod, side+" WebSocket cipher method")
 		f.String(side+"-ws-password", transport.DefaultWSPassword, side+" WebSocket cipher password")
 	}
+}
+
+func addTunnelCipherFlags(f *pflag.FlagSet, side string) {
+	addWSCipherFlags(f, side)
+	f.String("ws-method", transport.DefaultWSMethod, "WebSocket cipher method")
+	f.String("ws-password", transport.DefaultWSPassword, "WebSocket cipher password")
+	f.String("tcps-method", transport.DefaultWSMethod, "TCPS cipher method")
+	f.String("tcps-password", defaultTunnelTCPSPassword, "TCPS cipher password")
+}
+
+func tunnelWSCipherFlags(f *pflag.FlagSet, side string) utils.WSCipherConfig {
+	cfg := wsCipherFlags(f, side)
+	if f.Lookup("ws-method") != nil && f.Changed("ws-method") {
+		cfg.Method = mustStr(f, "ws-method")
+	}
+	if f.Lookup("ws-password") != nil && f.Changed("ws-password") {
+		cfg.Password = mustStr(f, "ws-password")
+	}
+	return cfg
+}
+
+func tunnelTCPSCipherFlags(f *pflag.FlagSet) utils.StreamCipherConfig {
+	return utils.StreamCipherConfig{
+		Method:   mustStr(f, "tcps-method"),
+		Password: mustStr(f, "tcps-password"),
+	}
+}
+
+func addTLSCAFlag(f *pflag.FlagSet) {
+	f.StringP("ca", "", "", "TLS CA certificate file (supports base64://)")
+}
+
+type udpPortValue struct {
+	raw     string
+	port    int
+	enabled bool
+}
+
+func (v *udpPortValue) Set(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		v.raw = ""
+		v.port = 0
+		v.enabled = false
+		return nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("invalid --udp-port %q: expected empty, 0, or 1..65535", raw)
+	}
+	v.raw = raw
+	v.port = n
+	v.enabled = true
+	return nil
+}
+
+func (v *udpPortValue) String() string { return v.raw }
+func (v *udpPortValue) Type() string   { return "string" }
+
+func addUDPPortFlag(f *pflag.FlagSet) {
+	f.Var(&udpPortValue{}, "udp-port", "set a shared SOCKS5 UDP relay port (empty disables, 0 picks one at startup, 1..65535 fixes the port). Concurrent clients on one IP can declare distinct source ports in UDP ASSOCIATE")
+}
+
+func mustUDPPort(f *pflag.FlagSet) (int, bool) {
+	flag := f.Lookup("udp-port")
+	if flag == nil {
+		return 0, false
+	}
+	if v, ok := flag.Value.(*udpPortValue); ok {
+		return v.port, v.enabled
+	}
+	return mustInt(f, "udp-port"), f.Changed("udp-port")
 }
 
 func addTCPSFlags(f *pflag.FlagSet, tcpForward bool) {
@@ -115,7 +188,7 @@ func mustDuration(f *pflag.FlagSet, name string) time.Duration {
 
 type durationValue struct {
 	value time.Duration
-	unit time.Duration
+	unit  time.Duration
 }
 
 func (d *durationValue) Set(raw string) error {
@@ -212,6 +285,32 @@ func mustCertBytes(f *pflag.FlagSet) (certBytes, keyBytes []byte, err error) {
 	return certBytes, keyBytes, nil
 }
 
+func mustCABytes(f *pflag.FlagSet) ([]byte, error) {
+	if f.Lookup("ca") == nil {
+		return nil, nil
+	}
+	raw, err := f.GetString("ca")
+	if err != nil {
+		return nil, err
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	data, ok, err := utils.DecodeBase64Value(raw)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return data, nil
+	}
+	data, err = utils.ReadFileLimit(raw, 4<<20)
+	if err != nil {
+		return nil, fmt.Errorf("read CA certificate %q: %w", raw, err)
+	}
+	return data, nil
+}
+
 func mustInt(f *pflag.FlagSet, name string) int {
 	v, _ := f.GetInt(name)
 	return v
@@ -267,12 +366,12 @@ func logPath(f *pflag.FlagSet) string {
 }
 
 func setupLogging(f *pflag.FlagSet) {
-	utils.SetupLoggingNoLog(logPath(f), optionalBool(f, "debug"), optionalBool(f, "warn"), optionalBool(f, "nolog"))
+	utils.SetupLoggingFull(logPath(f), optionalBool(f, "trace") || rootTrace, optionalBool(f, "debug"), optionalBool(f, "warn"), optionalBool(f, "nolog"))
 }
 
 func addKCPTuningFlags(f *pflag.FlagSet) {
 	cfg := transport.DefaultKCPConfig("default")
-	f.StringP("kcp-method", "", cfg.Crypt, "KCP crypt method: aes|aes-128|aes-192|none")
+	f.StringP("kcp-method", "", cfg.Crypt, "KCP crypt method: aes|aes-128|aes-192|salsa20|blowfish|twofish|cast5|3des|tea|xtea|xor|sm4|none")
 	f.StringP("kcp-mode", "", cfg.Mode, "KCP profile: fast3|fast2|fast|normal|manual")
 	f.IntP("kcp-mtu", "", cfg.MTU, "KCP maximum transmission unit")
 	f.IntP("kcp-sndwnd", "", cfg.SndWnd, "KCP send window size")

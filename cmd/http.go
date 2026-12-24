@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"os"
+	"strings"
 	"time"
 
 	svchttp "goproxy/services/http"
@@ -20,6 +21,7 @@ func init() {
 	f.StringP("local-type", "t", "tcp", "local transport: tcp|tcps|tls|kcp|ws|wss|h2|h2c|quic")
 	f.StringP("cert", "C", "proxy.crt", "TLS certificate file")
 	f.StringP("key", "K", "proxy.key", "TLS key file")
+	addTLSCAFlag(f)
 	f.StringArrayP("parent", "P", nil, "parent proxy address (repeatable)")
 	f.StringP("parent-type", "T", "", "parent transport (required with -P or --jumper): tcp|tcps|tls|kcp|ssh|ws|wss|h2|h2c|quic")
 	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
@@ -54,12 +56,16 @@ func init() {
 	f.StringP("control-url", "", "", "control callback URL")
 	durationSecondsFlag(f, "control-sleep", 30*time.Second, "control callback interval (bare values are seconds)")
 	f.BoolP("control-gzip", "", false, "gzip control callback POST body")
-	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight")
+	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight|batch")
 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
 	f.BoolP("lb-hashtarget", "", false, "hash load balancing by target address")
 	f.BoolP("lb-onlyha", "", false, "only use high-availability failover mode")
+	f.VarP(&durationValue{5 * time.Second, time.Second}, "check-parent-interval", "I", "check parent health every interval seconds, 0 disables checks")
 	durationMillisFlag(f, "timeout", 5*time.Second, "dial timeout")
+	f.IntP("http-header-buffer", "", 4096, "HTTP request header read buffer size in bytes")
+	durationMillisFlag(f, "http-header-timeout", 0, "HTTP request header read timeout (0 inherits --timeout)")
+	f.BoolP("disable-proxy-host", "", false, "do not add Proxy-Host header when forwarding HTTP requests to an HTTP parent")
 	durationMillisFlag(f, "http-timeout", 3*time.Second, "direct reachability probe timeout")
 	durationSecondsFlag(f, "interval", 10*time.Second, "direct reachability probe interval (bare values are seconds)")
 	addOutboundDNSFlags(f)
@@ -84,6 +90,8 @@ func init() {
 	f.StringVar(sshPass, "ssh-password", "", "SSH password")
 	f.StringP("ssh-key", "S", "", "SSH private key file")
 	f.StringP("ssh-keysalt", "s", "", "SSH private key passphrase")
+	f.StringP("ssh-known-hosts", "", "", "SSH known_hosts file path for parent host key verification")
+	f.StringP("ssh-host-key-sha256", "", "", "pinned OpenSSH SHA256 host key fingerprint for SSH parent")
 	f.BoolP("bind-listen", "", false, "bind outbound connection to the listener IP when possible")
 	f.StringArrayP("bind-ip", "", nil, "bind outbound IP rule ip:listen_port or ip:* (repeatable)")
 	durationSecondsFlag(f, "bind-refresh", 5*time.Second, "local interface refresh interval (bare values are seconds)")
@@ -91,6 +99,7 @@ func init() {
 	f.StringP("geoip", "", "", "MaxMind MMDB file for GeoIP routing")
 	f.StringP("geosite", "", "", "GeoSite domain list file for routing")
 	f.StringP("geo-country", "", "", "ISO country code: route matching destinations via parent (e.g. CN)")
+	f.StringP("hosts", "", "", "host overrides (ip@domain,... or hosts file, supports file://, base64://, str://)")
 }
 
 var httpCmd = &cobra.Command{
@@ -106,7 +115,18 @@ var httpCmd = &cobra.Command{
 		}
 		parentType := mustStr(f, "parent-type")
 		if len(parents) != 0 && parentType == "" {
-			return errors.New("parent type unkown,use -T <tls|tcp|ssh|kcp|ws|wss|tcps>")
+			allSchemed := true
+			for _, p := range parents {
+				if !strings.Contains(p, "://") {
+					allSchemed = false
+					break
+				}
+			}
+			if allSchemed {
+				parentType = "tcp"
+			} else {
+				return errors.New("parent type unkown,use -T <tls|tcp|ssh|kcp|ws|wss|tcps>")
+			}
 		}
 		if mustStr(f, "jumper") != "" {
 			switch parentType {
@@ -148,86 +168,108 @@ var httpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		lbDisableHealthCheck := false
+		if f.Changed("check-parent-interval") {
+			checkInterval := mustDuration(f, "check-parent-interval")
+			if checkInterval == 0 {
+				lbDisableHealthCheck = true
+			} else if !f.Changed("lb-retrytime") {
+				lbRetryTime = checkInterval
+			}
+		}
+		httpHeaderTimeout := mustDuration(f, "http-header-timeout")
 		certBytes, keyBytes, err := mustCertBytes(f)
+		if err != nil {
+			return err
+		}
+		caBytes, err := mustCABytes(f)
 		if err != nil {
 			return err
 		}
 
 		cfg := svchttp.Config{
-			LocalAddrs:       locals,
-			LocalType:        mustStr(f, "local-type"),
-			LocalTLSSingle:   mustBool(f, "local-tls-single"),
-			LocalWS:          wsCipherFlags(f, "local"),
-			ParentWS:         wsCipherFlags(f, "parent"),
-			LocalTCPS:        tcpsCipherFlags(f, "local"),
-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
-			CertFile:         mustStr(f, "cert"),
-			KeyFile:          mustStr(f, "key"),
-			CertBytes:        certBytes,
-			KeyBytes:         keyBytes,
-			ParentAddrs:      parents,
-			ParentType:       parentType,
-			ParentTLSSingle:  mustBool(f, "parent-tls-single"),
-			Always:           mustBool(f, "always"),
-			Intelligent:      mustStr(f, "intelligent"),
-			ProbeInterval:    mustDuration(f, "interval"),
-			ProbeTimeout:     mustDuration(f, "http-timeout"),
-			BlockedFile:      httpRoutingList(f, "blocked"),
-			DirectFile:       httpRoutingList(f, "direct"),
-			StopFile:         mustStr(f, "stop"),
-			OnlyFile:         mustStr(f, "only"),
-			StopPortFile:     mustStr(f, "stop-port"),
-			LocalBindIPs:     mustStringSlice(f, "local-bind-ips"),
-			GatewayIP:        mustStr(f, "gateway"),
-			AuthFile:         mustStr(f, "auth-file"),
-			AuthPairs:        authPairs,
-			AuthURL:          mustStr(f, "auth-url"),
-			AuthProxy:        mustStr(f, "auth-proxy"),
-			AuthNoUser:       mustBool(f, "auth-nouser"),
-			AuthCache:        mustDuration(f, "auth-cache"),
-			AuthFailCache:    mustDuration(f, "auth-fail-cache"),
-			MaxConns:         maxConns,
-			MaxConnsRate:     mustInt64(f, "max-conns-rate"),
-			RateLimit:        rateLimit,
-			LBMethod:         lbMethod,
-			LBTimeout:        lbTimeout,
-			LBRetryTime:      lbRetryTime,
-			LBHashTarget:     mustBool(f, "lb-hashtarget"),
-			LBOnlyHA:         mustBool(f, "lb-onlyha"),
-			EncryptKey:       mustStr(f, "encrypt-key"),
-			Compress:         mustBool(f, "compress"),
-			LocalEncryptKey:  mustStr(f, "local-encrypt"),
-			ParentEncryptKey: mustStr(f, "parent-encrypt"),
-			LocalCompress:    mustBool(f, "local-compress"),
-			ParentCompress:   mustBool(f, "parent-compress"),
-			ParentAuth:       mustStr(f, "parent-auth"),
-			KCPKey:           mustStr(f, "kcp-key"),
-			KCPConfig:        mustKCPConfig(f),
-			IPAllowFile:      mustStr(f, "ip-allow"),
-			IPDenyFile:       mustStr(f, "ip-deny"),
-			IPLimitFile:      mustStr(f, "ip-limit"),
-			Timeout:          timeout,
-			DNSAddresses:     mustStringSlice(f, "dns-address"),
-			DNSTTL:           mustDuration(f, "dns-ttl"),
-			DNSInterface:     mustStr(f, "dns-interface"),
-			TrafficURL:       mustStr(f, "traffic-url"),
-			TrafficMode:      mustStr(f, "traffic-mode"),
-			TrafficInterval:  mustDuration(f, "traffic-interval"),
-			FastGlobal:       mustBool(f, "fast-global"),
-			ControlURL:       mustStr(f, "control-url"),
-			ControlSleep:     mustDuration(f, "control-sleep"),
-			ControlGzip:      mustBool(f, "control-gzip"),
-			SSHUser:          mustStr(f, "ssh-user"),
-			SSHPass:          mustStr(f, "ssh-pass"),
-			SSHKey:           mustStr(f, "ssh-key"),
-			SSHKeyPassphrase: mustStr(f, "ssh-keysalt"),
-			BindListen:       mustBool(f, "bind-listen"),
-			BindIPs:          mustStringSlice(f, "bind-ip"),
-			BindRefresh:      mustDuration(f, "bind-refresh"),
-			Jumper:           mustStr(f, "jumper"),
-			GeoIPFile:        mustStr(f, "geoip"),
-			GeoSiteFile:      mustStr(f, "geosite"),
-			GeoCountry:       mustStr(f, "geo-country"),
+			LocalAddrs:           locals,
+			LocalType:            mustStr(f, "local-type"),
+			LocalTLSSingle:       mustBool(f, "local-tls-single"),
+			LocalWS:              wsCipherFlags(f, "local"),
+			ParentWS:             wsCipherFlags(f, "parent"),
+			LocalTCPS:            tcpsCipherFlags(f, "local"),
+			ParentTCPS:           tcpsCipherFlags(f, "parent"),
+			CertFile:             mustStr(f, "cert"),
+			KeyFile:              mustStr(f, "key"),
+			CertBytes:            certBytes,
+			KeyBytes:             keyBytes,
+			CABytes:              caBytes,
+			ParentAddrs:          parents,
+			ParentType:           parentType,
+			ParentTLSSingle:      mustBool(f, "parent-tls-single"),
+			Always:               mustBool(f, "always"),
+			Intelligent:          mustStr(f, "intelligent"),
+			ProbeInterval:        mustDuration(f, "interval"),
+			ProbeTimeout:         mustDuration(f, "http-timeout"),
+			BlockedFile:          httpRoutingList(f, "blocked"),
+			DirectFile:           httpRoutingList(f, "direct"),
+			StopFile:             mustStr(f, "stop"),
+			OnlyFile:             mustStr(f, "only"),
+			StopPortFile:         mustStr(f, "stop-port"),
+			LocalBindIPs:         mustStringSlice(f, "local-bind-ips"),
+			GatewayIP:            mustStr(f, "gateway"),
+			AuthFile:             mustStr(f, "auth-file"),
+			AuthPairs:            authPairs,
+			AuthURL:              mustStr(f, "auth-url"),
+			AuthProxy:            mustStr(f, "auth-proxy"),
+			AuthNoUser:           mustBool(f, "auth-nouser"),
+			AuthCache:            mustDuration(f, "auth-cache"),
+			AuthFailCache:        mustDuration(f, "auth-fail-cache"),
+			MaxConns:             maxConns,
+			MaxConnsRate:         mustInt64(f, "max-conns-rate"),
+			RateLimit:            rateLimit,
+			LBMethod:             lbMethod,
+			LBTimeout:            lbTimeout,
+			LBRetryTime:          lbRetryTime,
+			LBHashTarget:         mustBool(f, "lb-hashtarget"),
+			LBOnlyHA:             mustBool(f, "lb-onlyha"),
+			LBDisableHealthCheck: lbDisableHealthCheck,
+			EncryptKey:           mustStr(f, "encrypt-key"),
+			Compress:             mustBool(f, "compress"),
+			LocalEncryptKey:      mustStr(f, "local-encrypt"),
+			ParentEncryptKey:     mustStr(f, "parent-encrypt"),
+			LocalCompress:        mustBool(f, "local-compress"),
+			ParentCompress:       mustBool(f, "parent-compress"),
+			ParentAuth:           mustStr(f, "parent-auth"),
+			KCPKey:               mustStr(f, "kcp-key"),
+			KCPConfig:            mustKCPConfig(f),
+			IPAllowFile:          mustStr(f, "ip-allow"),
+			IPDenyFile:           mustStr(f, "ip-deny"),
+			IPLimitFile:          mustStr(f, "ip-limit"),
+			Timeout:              timeout,
+			HTTPHeaderBuffer:     mustInt(f, "http-header-buffer"),
+			HTTPHeaderTimeout:    httpHeaderTimeout,
+			DisableProxyHost:     mustBool(f, "disable-proxy-host"),
+			DNSAddresses:         mustStringSlice(f, "dns-address"),
+			DNSTTL:               mustDuration(f, "dns-ttl"),
+			DNSInterface:         mustStr(f, "dns-interface"),
+			HostsFile:            mustStr(f, "hosts"),
+			TrafficURL:           mustStr(f, "traffic-url"),
+			TrafficMode:          mustStr(f, "traffic-mode"),
+			TrafficInterval:      mustDuration(f, "traffic-interval"),
+			FastGlobal:           mustBool(f, "fast-global"),
+			ControlURL:           mustStr(f, "control-url"),
+			ControlSleep:         mustDuration(f, "control-sleep"),
+			ControlGzip:          mustBool(f, "control-gzip"),
+			SSHUser:              mustStr(f, "ssh-user"),
+			SSHPass:              mustStr(f, "ssh-pass"),
+			SSHKey:               mustStr(f, "ssh-key"),
+			SSHKeyPassphrase:     mustStr(f, "ssh-keysalt"),
+			SSHKnownHosts:        mustStr(f, "ssh-known-hosts"),
+			SSHHostKeySHA256:     mustStr(f, "ssh-host-key-sha256"),
+			BindListen:           mustBool(f, "bind-listen"),
+			BindIPs:              mustStringSlice(f, "bind-ip"),
+			BindRefresh:          mustDuration(f, "bind-refresh"),
+			Jumper:               mustStr(f, "jumper"),
+			GeoIPFile:            mustStr(f, "geoip"),
+			GeoSiteFile:          mustStr(f, "geosite"),
+			GeoCountry:           mustStr(f, "geo-country"),
 		}
 
 		svc, err := svchttp.New(cfg)

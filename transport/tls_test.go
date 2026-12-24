@@ -2,9 +2,15 @@ package transport
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -166,4 +172,140 @@ func TestTLSRejectsDifferentConfiguredCertificate(t *testing.T) {
 		t.Fatal("TLS dial unexpectedly accepted a different configured certificate")
 	}
 	<-serverDone
+}
+
+func testSignedLeafPair(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, serial int64, cn string) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+func TestTLSCustomCAVerification(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "custom-test-ca"},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	serverCert, serverKey := testSignedLeafPair(t, caCert, caKey, 2, "127.0.0.1")
+	clientCert, clientKey := testSignedLeafPair(t, caCert, caKey, 3, "client.test")
+	unrelatedCert, unrelatedKey := testWSSCertificate(t)
+
+	for _, kind := range []string{"tls", "wss", "quic"} {
+		for _, tc := range []struct {
+			name          string
+			serverC, srvK []byte
+			serverCA      []byte
+			serverSingle  bool
+			clientC, cliK []byte
+			clientCA      []byte
+			clientSingle  bool
+			wantOK        bool
+		}{
+			{"one-way-ca-signed-server", serverCert, serverKey, nil, true, nil, nil, caPEM, true, true},
+			{"one-way-unrelated-server", unrelatedCert, unrelatedKey, nil, true, nil, nil, caPEM, true, false},
+			{"mutual-ca-signed-both", serverCert, serverKey, caPEM, false, clientCert, clientKey, caPEM, false, true},
+			{"mutual-unrelated-client", serverCert, serverKey, caPEM, false, unrelatedCert, unrelatedKey, caPEM, false, false},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				lner, err := NewListener(Options{
+					Type: kind, CertBytes: tc.serverC, KeyBytes: tc.srvK, CABytes: tc.serverCA, TLSSingle: tc.serverSingle,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ln, err := lner.Listen(ctx, "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ln.Close()
+
+				serverErr := make(chan error, 1)
+				go func() {
+					c, err := ln.Accept()
+					if err != nil {
+						serverErr <- err
+						return
+					}
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+					_, err = io.CopyN(c, c, 2)
+					serverErr <- err
+				}()
+
+				dialer, err := NewDialer(Options{
+					Type: kind, CertBytes: tc.clientC, KeyBytes: tc.cliK, CABytes: tc.clientCA, TLSSingle: tc.clientSingle, Timeout: 3 * time.Second,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				conn, dialErr := dialer.Dial(ctx, ln.Addr().String())
+				if dialErr == nil {
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					if _, err := conn.Write([]byte("ok")); err != nil {
+						dialErr = err
+					} else {
+						buf := make([]byte, 2)
+						if _, err := io.ReadFull(conn, buf); err != nil {
+							dialErr = err
+						}
+					}
+					_ = conn.Close()
+				}
+				// Ensure server goroutine exits even when handshake fails before Accept returns a conn.
+				_ = ln.Close()
+				srvErr := <-serverErr
+				if tc.wantOK {
+					if dialErr != nil || srvErr != nil {
+						t.Fatalf("expected custom CA %s handshake to succeed: client=%v server=%v", kind, dialErr, srvErr)
+					}
+				} else if dialErr == nil && srvErr == nil {
+					t.Fatalf("expected custom CA %s handshake to reject unrelated certificate", kind)
+				}
+			})
+		}
+	}
 }

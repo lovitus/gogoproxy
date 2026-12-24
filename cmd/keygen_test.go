@@ -176,3 +176,51 @@ func newTestKeygenFlagSet(t *testing.T, args ...string) *pflag.FlagSet {
 	}
 	return fs
 }
+
+func TestKeygenCNAliasAndDaysValidity(t *testing.T) {
+	fs := pflag.NewFlagSet("keygen-full", pflag.ContinueOnError)
+	fs.StringP("cert", "C", "proxy", "")
+	fs.BoolP("sign", "s", false, "")
+	fs.StringP("ca", "", "proxy", "")
+	fs.StringP("child", "c", "", "")
+	cn := fs.StringP("common-name", "n", "", "")
+	fs.StringVar(cn, "cn", "", "")
+	fs.IntP("days", "d", defaultKeygenDays, "")
+	if err := fs.Parse([]string{"--cn", "alias.example", "-d", "45"}); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := resolveKeygenOptions(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.commonName != "alias.example" || opts.days != 45 {
+		t.Fatalf("opts = %+v, want cn=alias.example days=45", opts)
+	}
+
+	prefix := filepath.Join(t.TempDir(), "custom-days")
+	if err := generateSelfSignedCertificateWithDays(prefix, opts.commonName, opts.days); err != nil {
+		t.Fatal(err)
+	}
+	cert := readTestCertificate(t, prefix+".crt")
+	if want := cert.NotBefore.AddDate(0, 0, 45); !cert.NotAfter.Equal(want) {
+		t.Fatalf("NotAfter = %v, want %v", cert.NotAfter, want)
+	}
+
+	// Non-positive --days must be rejected.
+	for _, bad := range []string{"0", "-5"} {
+		badFS := pflag.NewFlagSet("keygen-bad-days", pflag.ContinueOnError)
+		badFS.StringP("cert", "C", "proxy", "")
+		badFS.BoolP("sign", "s", false, "")
+		badFS.StringP("ca", "", "proxy", "")
+		badFS.StringP("child", "c", "", "")
+		badCN := badFS.StringP("common-name", "n", "", "")
+		badFS.StringVar(badCN, "cn", "", "")
+		badFS.IntP("days", "d", defaultKeygenDays, "")
+		if err := badFS.Parse([]string{"--days", bad}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveKeygenOptions(badFS); err == nil {
+			t.Fatalf("expected --days=%s to be rejected", bad)
+		}
+	}
+}

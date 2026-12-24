@@ -1,10 +1,6 @@
 package cmd
 
 import (
-	"os"
-	"os/signal"
-	"syscall"
-
 	"github.com/spf13/cobra"
 
 	"goproxy/agent"
@@ -20,6 +16,7 @@ func init() {
 	f.StringP("jumper", "u", "", "cluster proxy: http://, https://, socks5://, socks5s://, ss:// (requires --id); localhost through an authenticated jumper means its IPv4 loopback, use [::1] for IPv6")
 	f.Duration("interval", 0, "override the service synchronization and heartbeat intervals")
 	f.BoolP("daemon", "D", false, "daemon mode")
+	f.BoolP("forever", "f", false, "auto-restart on crash")
 	f.StringP("log-file", "L", "", "log file")
 	f.StringP("log", "", "", "log file path (alias for --log-file)")
 	f.BoolP("debug", "", false, "debug")
@@ -37,6 +34,9 @@ var agentCmd = &cobra.Command{
 		if mustBool(f, "daemon") {
 			utils.Daemonize()
 		}
+		if mustBool(f, "forever") {
+			utils.Forever(logPath(f))
+		}
 		svc, err := agent.New(agent.Config{
 			Key:      mustStr(f, "key"),
 			Cluster:  mustStr(f, "cluster"),
@@ -47,8 +47,16 @@ var agentCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := serviceContext(cmd.Context())
 		defer stop()
+		stopDiag, err := startDiagnostics(ctx)
+		if err != nil {
+			return err
+		}
+		defer stopDiag()
+		if err := notifyDaemonReady(); err != nil {
+			return err
+		}
 		return svc.Run(ctx)
 	},
 }

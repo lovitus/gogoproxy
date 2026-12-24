@@ -10,6 +10,7 @@
 | 原版和本项目混用 P2P 端点的专有加密数据流 | UDP 打洞完成不代表加密流可用。原版 server + 本项目 client、反向组合都曾在首条加密流停住，显式相同 `--kcp-key` 也未解决。 | P2P 两端均使用本项目；需要混用时只能依赖已单独测过的中转路径，不能承诺打洞成功后直连。 |
 | 原版无确认的匿名流交接在任意多目标并发下只用一次发现 | 原版协议按领取顺序分配流，无法确认静默目标是否已领取。一个特定顺序通过不能证明所有并发顺序正确。 | 保留目标隔离保护，必要时另做发现或回退中转；本项目两端的已协商复用仍是必验功能。 |
 | `tserver/tbridge/tclient` 与原版端点任意组合的专有多连接隧道互通 | 普通 HTTP 请求在部分原版组合和全原版基线中超时；源站先发随机就绪数据后的成功不能代替正常 HTTP 验收。 | 三端均使用本项目。标准 TLS、证书校验和本项目多连接 TCP/UDP 隧道不在排除范围。 |
+| `bridge`/`server`/`client` 的专有 `tou`（TCP-over-UDP）传输协议 | 原版 `tou` 传输及配套 `--tou-method`/`--tou-password` 属于供应商专有封装，本项目不予复刻。 | 使用标准 `kcp` 传输，或使用 `tls`/`tcp`/`ws`/`wss`/`tcps`。 |
 
 ## 商业发行版与授权服务
 
@@ -29,6 +30,15 @@
 
 不购买授权、不绕过许可证、不修改供应商程序，也不以减少身份校验或目标隔离来追求互通。
 
+## 与原版 v15.2 的安全与设计差异
+
+以下差异为本项目刻意保留的安全校验或底层实现选择，不视为兼容缺陷：
+
+- **SSH 主机密钥校验（`-T ssh`）**：严格按 `~/.ssh/known_hosts`（或 `http`/`socks`/`sps` 显式传入的 `--ssh-known-hosts` / `--ssh-host-key-sha256`）校验远端 SSH 服务端主机密钥，不复刻原版 v15.2 忽略主机密钥校验的不安全行为。同时遵循 RFC 4254（`direct-tcpip`），`socks -T ssh` 仅支持 TCP 转发。
+- **`https://` / `socks5s://` 跳板 TLS 校验（`--jumper`）**：始终使用操作系统根证书校验跳板服务端 TLS 证书，不跳过证书验证。
+- **`--kcp-nocomp` 参数兼容**：命令行接受 `--kcp-nocomp` 以保持调用兼容，但作为空操作处理（本项目使用的 `kcp-go v5` 不包含数据包压缩层）。
+- **专有 `tou` 传输不复刻**：`bridge`/`server`/`client` 不实现原版专有 `tou`（TCP-over-UDP）传输协议，请使用标准 `kcp` 或 `tls`/`tcp`/`ws`/`wss`/`tcps`。
+
 ## 仍在支持范围
 
 - HTTP、SOCKS5、Shadowsocks、TCP/UDP 转发、DNS、出口绑定、跳板、限速和认证等通用功能没有因本次范围调整而排除。
@@ -42,14 +52,14 @@
 
 ## 单独延期
 
-`--luminati` 仍按用户此前决定延期，不能作为已实现功能。当前命令会明确返回 unsupported 错误，不会静默把该模式降级成普通 HTTP CONNECT。它不是本次为通过测试而新增的排除项。
+`--luminati` 仍按用户此前决定延期，不能作为已实现功能。`sps` 对 `--luminati` 和上级 URL 中的 `luminati=true` 均会明确返回 unsupported 错误；`http` 和 `socks` 不注册 `--luminati` 参数，并会对上级 URL 中的 `luminati=true` 明确返回 unsupported 错误，均不会静默降级为普通 HTTP CONNECT。它不是本次为通过测试而新增的排除项。其余未实现或延期处理的商业特性与低优先级兼容项见 [延期任务清单](postponed-tasks.md)。
 
 ## 保留的诊断
 
 CLI 验收脚本使用 `--scope supported`（默认）或 `--scope vendor`。GitHub workflow `Proxy CLI interop v15.2` 提供相同的 `scope` 输入。两者使用相同的独立源站与请求校验，但专有隧道矩阵的要求不同：
 
-- `supported` 必须运行本项目的 P2P 和多连接隧道场景，不依赖原版帮助输出决定是否测试；原版 DNS 失败仍可见，但不替代本项目断言。
-- `vendor` 保留原始严格混用矩阵、原版基线和失败判定。选择此范围并不承诺它能够通过；当前已知专有互通限制仍存在。
+- `supported` 覆盖本项目自身的 P2P 与多连接隧道验收，以及与原版 v15.2 的真实 `U <-> L` 通信验证，包括 `mux`（`plain`/`tls`/`kcp`，`UUU`/`LLL`/`LUU`/`ULU`/`UUL`）、`p2p`（`LUL`/`ULU`，并在直连校验中通过 `SIGSTOP` 暂停 bridge）、`http`/`socks`/`tcp`/`udp`/`sps`（含 Shadowsocks TCP/UDP 与协议转换、级联认证）、`dns`、`jumper`、`keygen` 与 `--ca`；不依赖原版帮助输出决定是否测试，原版 DNS 失败仍如实记录，但不替代本项目断言。
+- `vendor` 保留原始严格混用矩阵（包括已知不兼容的专有端点混用，如 `p2p` 的 `LUU`/`UUL` 及 `multi` 混用）、原版基线和失败判定。选择此范围并不承诺它能够通过；当前已知专有互通限制仍存在。
 - `cluster` 中的受控控制器测试不是真实 ProxyAdmin Cluster 验收，无论选择哪个范围都不能这样声称。
 
 workflow 始终记录所选 scope。独立的面板、出口绑定、TUN、更新和 macOS DNS 脚本不切换上述矩阵范围，仍按各自的功能判据输出结果；其中 `selected-matrix` 表示该独立脚本的场景集合，不表示完整 vendor 互通。

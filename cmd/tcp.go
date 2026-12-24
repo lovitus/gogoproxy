@@ -21,8 +21,10 @@ func init() {
 	f.StringP("local-type", "t", "tcp", "local protocol: tcp|tcps|tls|kcp|ws|wss")
 	f.StringP("cert", "C", "proxy.crt", "TLS certificate file")
 	f.StringP("key", "K", "proxy.key", "TLS key file")
+	addTLSCAFlag(f)
 	f.StringArrayP("parent", "P", nil, "parent address (repeatable)")
 	f.StringP("parent-type", "T", "tcp", "parent protocol: tcp|tcps|tls|udp|kcp|ws|wss")
+	f.BoolP("parent-tls-single", "", false, "use one-way TLS when dialing parent TLS transport")
 	durationMillisFlag(f, "timeout", 10*time.Second, "dial timeout")
 	f.Int64P("max-conns", "", 0, "max concurrent connections")
 	f.Int64P("max-conns-rate", "", 20, "max accepted connections per second (0=unlimited)")
@@ -34,9 +36,10 @@ func init() {
 	f.StringP("traffic-mode", "", "normal", "traffic report mode: normal|fast")
 	durationSecondsFlag(f, "traffic-interval", 5*time.Second, "fast traffic report interval (bare values are seconds)")
 	f.BoolP("fast-global", "", false, "use one global batch reporter for fast traffic mode")
-	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight")
+	f.StringP("lb-method", "", "roundrobin", "load balance: roundrobin|leastconn|leasttime|hash|weight|batch")
 	f.StringP("lb-retrytime", "", "5s", "load-balance health-check interval; bare numbers are milliseconds")
 	f.StringP("lb-timeout", "", "", "load-balance health-check timeout; bare numbers are milliseconds (default: --timeout)")
+	f.VarP(&durationValue{5 * time.Second, time.Second}, "check-parent-interval", "I", "check parent health every interval seconds, 0 disables checks")
 	f.BoolP("lb-onlyha", "", false, "only use high-availability failover mode")
 	f.StringP("encrypt-key", "e", "", "local AES key")
 	f.BoolP("compress", "c", false, "compress local side")
@@ -48,7 +51,10 @@ func init() {
 	f.BoolP("C", "", false, "alias for --parent-compress")
 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key")
 	addKCPTuningFlags(f)
-	addWSCipherFlags(f, "local", "parent")
+	f.StringP("local-ws-method", "a", transport.DefaultWSMethod, "local WebSocket cipher method")
+	f.StringP("local-ws-password", "d", transport.DefaultWSPassword, "local WebSocket cipher password")
+	f.StringP("parent-ws-method", "A", transport.DefaultWSMethod, "parent WebSocket cipher method")
+	f.String("parent-ws-password", transport.DefaultWSPassword, "parent WebSocket cipher password")
 	addTCPSFlags(f, true)
 	f.Bool("local-tls-single", false, "use server-only certificate authentication on TLS-based listeners")
 	f.StringP("ip-allow", "", "", "IP allow-list file")
@@ -69,7 +75,7 @@ func init() {
 
 // Only the four shorthands change meaning. Explicit long options always keep
 // their own value, including when both encryption layers are requested.
-func tcpCarrierFlags(flags *pflag.FlagSet, localTCPS, parentTCPS bool) *pflag.FlagSet {
+func tcpCarrierFlags(flags, inherited *pflag.FlagSet, localTCPS, parentTCPS bool) *pflag.FlagSet {
 	short := make(map[string]string)
 	if !localTCPS {
 		short["local-tcps-method"], short["local-compress"] = "", "m"
@@ -87,6 +93,18 @@ func tcpCarrierFlags(flags *pflag.FlagSet, localTCPS, parentTCPS bool) *pflag.Fl
 		}
 		parser.AddFlag(&copy)
 	})
+	if inherited != nil {
+		inherited.VisitAll(func(flag *pflag.Flag) {
+			if parser.Lookup(flag.Name) != nil {
+				return
+			}
+			copy := *flag
+			if copy.Shorthand != "" && parser.ShorthandLookup(copy.Shorthand) != nil {
+				copy.Shorthand = ""
+			}
+			parser.AddFlag(&copy)
+		})
+	}
 	return parser
 }
 
@@ -143,6 +161,7 @@ func tcpFlagValues(parser *pflag.FlagSet, args []string) ([]tcpFlagValue, error)
 
 func parseTCPFlags(cmd *cobra.Command, args []string) error {
 	f := cmd.Flags()
+	inherited := cmd.InheritedFlags()
 	var selected []tcpFlagValue
 	matched := false
 	var syntaxErr error
@@ -150,7 +169,7 @@ func parseTCPFlags(cmd *cobra.Command, args []string) error {
 	// calling Value.Set, which would append repeatable flags on every pass.
 	for _, localTCPS := range []bool{false, true} {
 		for _, parentTCPS := range []bool{false, true} {
-			values, err := tcpFlagValues(tcpCarrierFlags(f, localTCPS, parentTCPS), args)
+			values, err := tcpFlagValues(tcpCarrierFlags(f, inherited, localTCPS, parentTCPS), args)
 			if err != nil {
 				if syntaxErr == nil {
 					syntaxErr = err
@@ -187,7 +206,11 @@ func parseTCPFlags(cmd *cobra.Command, args []string) error {
 		if v.carrierShort && v.value == "" {
 			return fmt.Errorf("--%s requires a nonempty value", v.name)
 		}
-		if err := f.Set(v.name, v.value); err != nil {
+		target := f
+		if target.Lookup(v.name) == nil && inherited.Lookup(v.name) != nil {
+			target = inherited
+		}
+		if err := target.Set(v.name, v.value); err != nil {
 			return fmt.Errorf("invalid value for --%s", v.name)
 		}
 	}
@@ -240,6 +263,10 @@ var tcpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		rateLimit, err := mustByteRateAlias(f, "rate-limit", "limit")
 		if err != nil {
 			return err
@@ -257,53 +284,64 @@ var tcpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		lbDisableHealthCheck := false
+		if f.Changed("check-parent-interval") {
+			if interval := mustDuration(f, "check-parent-interval"); interval == 0 {
+				lbDisableHealthCheck = true
+			} else if !f.Changed("lb-retrytime") {
+				lbRetryTime = interval
+			}
+		}
 		lbTimeout, err := mustDurationMillis(f, "lb-timeout", timeout)
 		if err != nil {
 			return err
 		}
 		cfg := svctcp.Config{
-			LocalAddrs:       locals,
-			LocalType:        mustStr(f, "local-type"),
-			LocalTLSSingle:   mustBool(f, "local-tls-single"),
-			LocalWS:          wsCipherFlags(f, "local"),
-			ParentWS:         wsCipherFlags(f, "parent"),
-			LocalTCPS:        tcpsCipherFlags(f, "local"),
-			ParentTCPS:       tcpsCipherFlags(f, "parent"),
-			CertFile:         mustStr(f, "cert"),
-			KeyFile:          mustStr(f, "key"),
-			CertBytes:        certBytes,
-			KeyBytes:         keyBytes,
-			ParentAddrs:      mustStringSlice(f, "parent"),
-			ParentType:       mustStr(f, "parent-type"),
-			Timeout:          timeout,
-			MaxConns:         mustInt64(f, "max-conns"),
-			MaxConnsRate:     mustInt64(f, "max-conns-rate"),
-			RateLimit:        rateLimit,
-			IPRate:           ipRate,
-			PortRate:         portRate,
-			TrafficURL:       mustStr(f, "traffic-url"),
-			TrafficMode:      mustStr(f, "traffic-mode"),
-			TrafficInterval:  mustDuration(f, "traffic-interval"),
-			FastGlobal:       mustBool(f, "fast-global"),
-			LBMethod:         mustStr(f, "lb-method"),
-			LBTimeout:        lbTimeout,
-			LBRetryTime:      lbRetryTime,
-			LBOnlyHA:         mustBool(f, "lb-onlyha"),
-			EncryptKey:       mustStr(f, "encrypt-key"),
-			Compress:         mustBoolAlias(f, "compress", "c"),
-			LocalEncryptKey:  mustStr(f, "local-encrypt"),
-			ParentEncryptKey: mustStr(f, "parent-encrypt"),
-			LocalCompress:    mustBool(f, "local-compress"),
-			ParentCompress:   mustBoolAlias(f, "parent-compress", "C"),
-			KCPKey:           mustStr(f, "kcp-key"),
-			KCPConfig:        mustKCPConfig(f),
-			IPAllowFile:      mustStr(f, "ip-allow"),
-			IPDenyFile:       mustStr(f, "ip-deny"),
-			LockPort:         mustBool(f, "lock-port"),
-			BindListen:       mustBool(f, "bind-listen"),
-			BindIPs:          mustStringSlice(f, "bind-ip"),
-			BindRefresh:      mustDuration(f, "bind-refresh"),
-			Jumper:           mustStr(f, "jumper"),
+			LocalAddrs:           locals,
+			LocalType:            mustStr(f, "local-type"),
+			LocalTLSSingle:       mustBool(f, "local-tls-single"),
+			LocalWS:              wsCipherFlags(f, "local"),
+			ParentWS:             wsCipherFlags(f, "parent"),
+			LocalTCPS:            tcpsCipherFlags(f, "local"),
+			ParentTCPS:           tcpsCipherFlags(f, "parent"),
+			CertFile:             mustStr(f, "cert"),
+			KeyFile:              mustStr(f, "key"),
+			CertBytes:            certBytes,
+			KeyBytes:             keyBytes,
+			CABytes:              caBytes,
+			ParentAddrs:          mustStringSlice(f, "parent"),
+			ParentType:           mustStr(f, "parent-type"),
+			ParentTLSSingle:      mustBool(f, "parent-tls-single"),
+			Timeout:              timeout,
+			MaxConns:             mustInt64(f, "max-conns"),
+			MaxConnsRate:         mustInt64(f, "max-conns-rate"),
+			RateLimit:            rateLimit,
+			IPRate:               ipRate,
+			PortRate:             portRate,
+			TrafficURL:           mustStr(f, "traffic-url"),
+			TrafficMode:          mustStr(f, "traffic-mode"),
+			TrafficInterval:      mustDuration(f, "traffic-interval"),
+			FastGlobal:           mustBool(f, "fast-global"),
+			LBMethod:             mustStr(f, "lb-method"),
+			LBTimeout:            lbTimeout,
+			LBRetryTime:          lbRetryTime,
+			LBOnlyHA:             mustBool(f, "lb-onlyha"),
+			LBDisableHealthCheck: lbDisableHealthCheck,
+			EncryptKey:           mustStr(f, "encrypt-key"),
+			Compress:             mustBoolAlias(f, "compress", "c"),
+			LocalEncryptKey:      mustStr(f, "local-encrypt"),
+			ParentEncryptKey:     mustStr(f, "parent-encrypt"),
+			LocalCompress:        mustBool(f, "local-compress"),
+			ParentCompress:       mustBoolAlias(f, "parent-compress", "C"),
+			KCPKey:               mustStr(f, "kcp-key"),
+			KCPConfig:            mustKCPConfig(f),
+			IPAllowFile:          mustStr(f, "ip-allow"),
+			IPDenyFile:           mustStr(f, "ip-deny"),
+			LockPort:             mustBool(f, "lock-port"),
+			BindListen:           mustBool(f, "bind-listen"),
+			BindIPs:              mustStringSlice(f, "bind-ip"),
+			BindRefresh:          mustDuration(f, "bind-refresh"),
+			Jumper:               mustStr(f, "jumper"),
 		}
 		svc, err := svctcp.New(cfg)
 		if err != nil {

@@ -16,7 +16,10 @@ func init() {
 	f.StringP("parent-type", "T", "udp", "parent protocol: tcp|tls|udp|kcp")
 	f.StringP("cert", "C", "proxy.crt", "TLS certificate file")
 	f.StringP("key", "K", "proxy.key", "TLS key file")
-	durationMillisFlag(f, "timeout", 10*time.Second, "dial timeout")
+	addTLSCAFlag(f)
+	f.VarP(&durationValue{10 * time.Second, time.Millisecond}, "timeout", "t", "dial timeout (bare values are milliseconds)")
+	f.VarP(&durationValue{60 * time.Second, time.Second}, "gc-interval", "i", "UDP flow idle GC interval (bare values are seconds)")
+	f.VarP(&durationValue{5 * time.Second, time.Second}, "check-parent-interval", "I", "check parent health every interval seconds, 0 disables checks")
 	f.StringP("rate-limit", "r", "0", "per-client packet flow rate limit bytes/sec, supports K/M/G suffix (0=unlimited)")
 	f.StringP("limit", "l", "", "alias for --rate-limit")
 	f.StringP("ip-rate", "", "0", "total byte/sec limit per client IP, supports K/M/G suffix (0=unlimited)")
@@ -65,6 +68,10 @@ var udpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		caBytes, err := mustCABytes(f)
+		if err != nil {
+			return err
+		}
 		rateLimit, err := mustByteRateAlias(f, "rate-limit", "limit")
 		if err != nil {
 			return err
@@ -77,32 +84,45 @@ var udpCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		var lbRetryTime time.Duration
+		var lbDisableHealthCheck bool
+		if f.Changed("check-parent-interval") {
+			if interval := mustDuration(f, "check-parent-interval"); interval == 0 {
+				lbDisableHealthCheck = true
+			} else {
+				lbRetryTime = interval
+			}
+		}
 		cfg := svcudp.Config{
-			LocalAddrs:      locals,
-			ParentAddrs:     mustStringSlice(f, "parent"),
-			ParentType:      mustStr(f, "parent-type"),
-			CertFile:        mustStr(f, "cert"),
-			KeyFile:         mustStr(f, "key"),
-			CertBytes:       certBytes,
-			KeyBytes:        keyBytes,
-			Timeout:         mustDuration(f, "timeout"),
-			RateLimit:       rateLimit,
-			IPRate:          ipRate,
-			PortRate:        portRate,
-			TrafficURL:      mustStr(f, "traffic-url"),
-			TrafficMode:     mustStr(f, "traffic-mode"),
-			TrafficInterval: mustDuration(f, "traffic-interval"),
-			FastGlobal:      mustBool(f, "fast-global"),
-			EncryptKey:      mustStr(f, "encrypt-key"),
-			Compress:        mustBool(f, "compress"),
-			KCPKey:          mustStr(f, "kcp-key"),
-			KCPConfig:       mustKCPConfig(f),
-			IPAllowFile:     mustStr(f, "ip-allow"),
-			IPDenyFile:      mustStr(f, "ip-deny"),
-			LockPort:        mustBool(f, "lock-port"),
-			BindListen:      mustBool(f, "bind-listen"),
-			BindIPs:         mustStringSlice(f, "bind-ip"),
-			BindRefresh:     mustDuration(f, "bind-refresh"),
+			LocalAddrs:           locals,
+			ParentAddrs:          mustStringSlice(f, "parent"),
+			ParentType:           mustStr(f, "parent-type"),
+			CertFile:             mustStr(f, "cert"),
+			KeyFile:              mustStr(f, "key"),
+			CertBytes:            certBytes,
+			KeyBytes:             keyBytes,
+			CABytes:              caBytes,
+			Timeout:              mustDuration(f, "timeout"),
+			GCInterval:           mustDuration(f, "gc-interval"),
+			LBRetryTime:          lbRetryTime,
+			LBDisableHealthCheck: lbDisableHealthCheck,
+			RateLimit:            rateLimit,
+			IPRate:               ipRate,
+			PortRate:             portRate,
+			TrafficURL:           mustStr(f, "traffic-url"),
+			TrafficMode:          mustStr(f, "traffic-mode"),
+			TrafficInterval:      mustDuration(f, "traffic-interval"),
+			FastGlobal:           mustBool(f, "fast-global"),
+			EncryptKey:           mustStr(f, "encrypt-key"),
+			Compress:             mustBool(f, "compress"),
+			KCPKey:               mustStr(f, "kcp-key"),
+			KCPConfig:            mustKCPConfig(f),
+			IPAllowFile:          mustStr(f, "ip-allow"),
+			IPDenyFile:           mustStr(f, "ip-deny"),
+			LockPort:             mustBool(f, "lock-port"),
+			BindListen:           mustBool(f, "bind-listen"),
+			BindIPs:              mustStringSlice(f, "bind-ip"),
+			BindRefresh:          mustDuration(f, "bind-refresh"),
 		}
 		svc, err := svcudp.New(cfg)
 		if err != nil {

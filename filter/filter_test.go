@@ -94,3 +94,48 @@ func TestRewriter(t *testing.T) {
 		t.Fatalf("Rewrite passthrough = %q", got)
 	}
 }
+
+func TestAccessFilterExactBareDomainVsWildcards(t *testing.T) {
+	only := NewAccessFilter("str://a.com,*.taobao.com,**.baidu.com,?.qq.com,192.0.2.*,2001:db8::1", "", "")
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{
+		{"a.com:443", true},
+		{"A.COM.:80", true},
+		{"sub.a.com:443", false},
+		{"deep.sub.a.com:443", false},
+		{"www.taobao.com:443", true},
+		{"a.b.taobao.com:443", false},
+		{"taobao.com:443", false},
+		{"www.baidu.com:443", true},
+		{"a.b.baidu.com:443", true},
+		{"baidu.com:443", false},
+		{"x.qq.com:443", true},
+		{"xy.qq.com:443", false},
+		{"192.0.2.15:443", true},
+		{"[2001:db8::1]:443", true},
+		{"[2001:db8::2]:443", false},
+	} {
+		if got := only.Allow(tc.target); got != tc.want {
+			t.Errorf("only.Allow(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+
+	stop := NewAccessFilter("", "str://a.com", "")
+	if stop.Allow("a.com:443") {
+		t.Fatal("stop bare domain should block exact host a.com")
+	}
+	if !stop.Allow("sub.a.com:443") {
+		t.Fatal("stop bare domain should NOT block subdomain sub.a.com")
+	}
+
+	// DomainFilter (-b/-d) must retain right-suffix matching for bare entries.
+	dom := NewDomainFilter("str://a.com", "str://b.com")
+	if got := dom.Decide("sub.a.com:443"); got != DecisionProxy {
+		t.Fatalf("DomainFilter blocked suffix = %v, want DecisionProxy", got)
+	}
+	if got := dom.Decide("sub.b.com:443"); got != DecisionDirect {
+		t.Fatalf("DomainFilter direct suffix = %v, want DecisionDirect", got)
+	}
+}

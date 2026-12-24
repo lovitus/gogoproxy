@@ -24,10 +24,12 @@ func init() {
 	f.StringP("peer", "", "", "peer reflexive address host:port (obtained from --discover on peer side)")
 	f.DurationP("timeout", "", 15*time.Second, "hole-punch timeout")
 	f.StringP("kcp-key", "", defaultKCPKey, "KCP key for encrypted P2P transport")
+	addKCPTuningFlags(f)
 	f.StringSliceP("local", "l", []string{":12345"}, "local TCP listen address(es) to forward over P2P tunnel")
 	f.StringP("target", "T", "", "target address to forward to on the peer side")
 	f.BoolP("discover", "d", false, "only discover and print public address, then exit")
 	f.BoolP("daemon", "D", false, "run as daemon")
+	f.BoolP("forever", "f", false, "auto-restart on crash")
 	f.StringP("log-file", "L", "", "log file path")
 	f.StringP("log", "", "", "log file path (alias for --log-file)")
 	f.BoolP("debug", "", false, "debug logging")
@@ -45,6 +47,9 @@ var p2pCmd = &cobra.Command{
 		if mustBool(f, "daemon") {
 			utils.Daemonize()
 		}
+		if mustBool(f, "forever") {
+			utils.Forever(logPath(f))
+		}
 
 		stunSrv := mustStr(f, "stun")
 		port := mustInt(f, "port")
@@ -56,8 +61,24 @@ var p2pCmd = &cobra.Command{
 		if !discoverOnly && peerAddr == "" {
 			return fmt.Errorf("--peer is required for hole-punching (get it from --discover on the peer)")
 		}
+		var locals []string
+		if !discoverOnly {
+			var err error
+			locals, err = mustExpandedAddrs(f, "local")
+			if err != nil {
+				return err
+			}
+		}
+		kcpCfg := mustKCPConfig(f)
 		ctx, stop := serviceContext(cmd.Context())
 		defer stop()
+		if !discoverOnly {
+			stopDiag, err := startDiagnostics(ctx)
+			if err != nil {
+				return err
+			}
+			defer stopDiag()
+		}
 		puncher, err := p2p.Prepare(port)
 		if err != nil {
 			return err
@@ -80,7 +101,12 @@ var p2pCmd = &cobra.Command{
 
 		fmt.Fprintf(out, "Hole-punching to peer %s ...\n", peerAddr)
 		conv := p2p.ConversationID(mapped.String(), peerAddr, kcpKey)
-		directConn, err := puncher.PunchKCP(peerAddr, kcpKey, conv, timeout)
+		var directConn net.Conn
+		if kcpCfg != nil {
+			directConn, err = puncher.PunchKCPConfig(peerAddr, *kcpCfg, conv, timeout)
+		} else {
+			directConn, err = puncher.PunchKCP(peerAddr, kcpKey, conv, timeout)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -94,7 +120,7 @@ var p2pCmd = &cobra.Command{
 			_ = directConn.Close()
 			return fmt.Errorf("smux session: %w", err)
 		}
-		return forwardP2P(ctx, sess, mustStringSlice(f, "local"), mustStr(f, "target"), out)
+		return forwardP2P(ctx, sess, locals, mustStr(f, "target"), out)
 	},
 }
 
@@ -120,6 +146,9 @@ func forwardP2P(parent context.Context, sess *smux.Session, locals []string, tar
 		listeners = append(listeners, ln)
 	}
 	if err := notifyAgentReady(); err != nil {
+		return err
+	}
+	if err := notifyDaemonReady(); err != nil {
 		return err
 	}
 	dialer := net.Dialer{Timeout: 10 * time.Second}

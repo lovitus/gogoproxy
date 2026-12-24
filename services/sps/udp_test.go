@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"goproxy/auth"
 	svcsocks5 "goproxy/services/socks5"
 	"goproxy/ss"
 )
@@ -504,4 +506,123 @@ func startSocks5UDPParent(t *testing.T) string {
 		t.Fatalf("SOCKS5 listeners = %d, want 1", len(addrs))
 	}
 	return addrs[0]
+}
+
+func TestSPSUDPGeoSiteRoutingWithoutGeoCountry(t *testing.T) {
+	geoSiteFile := filepath.Join(t.TempDir(), "geosite.txt")
+	if err := os.WriteFile(geoSiteFile, []byte("proxied.invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := New(Config{
+		ParentAddrs: []string{"127.0.0.1:1080"},
+		ParentProto: "socks",
+		UDPEnabled:  true,
+		GeoSiteFile: geoSiteFile,
+		GeoCountry:  "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Stop()
+
+	if svc.geoForceDirect(t.Context(), "sub.proxied.invalid:443", auth.Result{}) {
+		t.Fatal("TCP GeoSite match should route via parent even when --geo-country is empty")
+	}
+	if !svc.geoForceDirect(t.Context(), "direct.invalid:443", auth.Result{}) {
+		t.Fatal("TCP GeoSite non-match should route direct")
+	}
+
+	_, useParent, release, err := svc.selectUDPParent(t.Context(), "sub.proxied.invalid:53", "127.0.0.1:12345", auth.Result{}, proxyCredentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if !useParent {
+		t.Fatal("UDP GeoSite match should select parent even when --geo-country is empty")
+	}
+
+	_, useParent, release, err = svc.selectUDPParent(t.Context(), "direct.invalid:53", "127.0.0.1:12345", auth.Result{}, proxyCredentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if useParent {
+		t.Fatal("UDP GeoSite non-match should route direct")
+	}
+}
+
+func TestSPSShadowsocksCustomUDPAddr(t *testing.T) {
+	// Use a stream cipher in-process because go-shadowsocks2 AEAD shares a
+	// process-wide salt replay filter between client and server (cross-process
+	// AEAD --ssudp-addr is covered in acceptance/tunnel_cli_e2e.py).
+	svc, tcpAddr := startSPSTestService(t, Config{
+		SSMethod:     "aes-256-cfb",
+		SSKey:        "custom-secret",
+		SSUDPEnabled: true,
+		SSUDPAddr:    "127.0.0.1:0",
+	})
+	if len(svc.ssListeners) != 1 {
+		t.Fatalf("SS UDP listeners = %d, want 1", len(svc.ssListeners))
+	}
+	ssUDPAddr := svc.ssListeners[0].LocalAddr().String()
+	if ssUDPAddr == tcpAddr {
+		t.Fatalf("SS UDP addr %s matched TCP addr %s, want separate custom port", ssUDPAddr, tcpAddr)
+	}
+	raw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	spec, err := ss.NewCipherSpec("aes-256-cfb", "custom-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := ss.WrapPacketConn(raw, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := startTestUDPEcho(t)
+	plain, err := ss.PacketWithAddr(target, []byte("custom-ssudp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp4", ssUDPAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.WriteTo(plain, udpAddr); err != nil {
+		t.Fatal(err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(4 * time.Second))
+	buf := make([]byte, 1500)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respTarget, payload, err := ss.SplitPacket(buf[:n])
+	if err != nil || respTarget != target || string(payload) != "custom-ssudp" {
+		t.Fatalf("target=%q payload=%q err=%v", respTarget, payload, err)
+	}
+}
+
+func TestSPSUDPPortCacheAndKeyRuleValidation(t *testing.T) {
+	if svc, err := New(Config{UDPKeyRule: "invalid"}); err == nil {
+		svc.Stop()
+		t.Fatal("accepted invalid UDPKeyRule")
+	}
+	parentAddr := startSocks5UDPParent(t)
+	_, addr := startSPSTestService(t, Config{
+		ParentAddrs:  []string{parentAddr},
+		ParentProto:  "socks",
+		UDPEnabled:   true,
+		UDPPortCache: true,
+		UDPKeyRule:   "src-local",
+	})
+	control := dialSPSSocks(t, addr)
+	defer control.Close()
+	packet, relay := cascadeUDPAssociate(t, control)
+	target := startTestUDPEcho(t)
+	for i := range 2 {
+		cascadeUDPExchange(t, packet, relay, target, fmt.Sprintf("sps-cached-%d", i))
+	}
 }

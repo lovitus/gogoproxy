@@ -53,6 +53,15 @@ func (ep UpstreamEndpoint) DialAddress(transport string) string {
 	return ep.Addr
 }
 
+// IsLuminati reports whether the upstream query requested unsupported Luminati mode.
+func (ep UpstreamEndpoint) IsLuminati() bool {
+	if ep.RawQuery == nil {
+		return false
+	}
+	v := strings.TrimSpace(ep.RawQuery.Get("luminati"))
+	return strings.EqualFold(v, "true") || v == "1"
+}
+
 // StreamCipherConfig holds the local cipher settings for WS or TCPS.
 type StreamCipherConfig struct {
 	Method   string

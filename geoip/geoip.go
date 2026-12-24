@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -57,9 +58,29 @@ func (r *Reader) LookupCountry(addr string) (string, error) {
 	return r.LookupCountryContext(ctx, addr)
 }
 
+// IPResolver resolves a hostname to IP addresses.
+type IPResolver interface {
+	Resolve(ctx context.Context, host string) ([]net.IP, error)
+}
+
+func hasResolver(r IPResolver) bool {
+	if r == nil {
+		return false
+	}
+	v := reflect.ValueOf(r)
+	return v.Kind() != reflect.Ptr || !v.IsNil()
+}
+
 // LookupCountryContext performs hostname resolution with caller-controlled
 // cancellation before querying the local database.
 func (r *Reader) LookupCountryContext(ctx context.Context, addr string) (string, error) {
+	return r.LookupCountryWithResolver(ctx, nil, addr)
+}
+
+// LookupCountryWithResolver performs hostname resolution using resolver (or
+// net.DefaultResolver when nil) with caller-controlled cancellation before
+// querying the local database.
+func (r *Reader) LookupCountryWithResolver(ctx context.Context, resolver IPResolver, addr string) (string, error) {
 	if r == nil {
 		return "", fmt.Errorf("nil geoip reader")
 	}
@@ -77,11 +98,20 @@ func (r *Reader) LookupCountryContext(ctx context.Context, addr string) (string,
 	}
 	ip := net.ParseIP(parseHost)
 	if ip == nil {
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, strings.TrimSuffix(host, "."))
-		if err != nil || len(ips) == 0 {
-			return "", nil
+		lookupHost := strings.TrimSuffix(host, ".")
+		if hasResolver(resolver) {
+			ips, err := resolver.Resolve(ctx, lookupHost)
+			if err != nil || len(ips) == 0 {
+				return "", nil
+			}
+			ip = ips[0]
+		} else {
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, lookupHost)
+			if err != nil || len(ips) == 0 {
+				return "", nil
+			}
+			ip = ips[0].IP
 		}
-		ip = ips[0].IP
 	}
 	if ip == nil {
 		return "", nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"errors"
+	"io"
 	"math/rand"
 	"net"
 	"net/url"
@@ -27,11 +28,12 @@ const (
 	LeastTime  Method = "leasttime"
 	Hash       Method = "hash"
 	Weight     Method = "weight"
+	Batch      Method = "batch"
 )
 
 func ValidMethod(method Method) bool {
 	switch method {
-	case "", RoundRobin, LeastConn, LeastTime, Hash, Weight:
+	case "", RoundRobin, LeastConn, LeastTime, Hash, Weight, Batch:
 		return true
 	default:
 		return false
@@ -76,6 +78,15 @@ type countedConn struct {
 	net.Conn
 	upstream *Upstream
 	once     sync.Once
+}
+
+type writerOnly struct{ io.Writer }
+
+func (c *countedConn) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(writerOnly{c.Conn}, r)
 }
 
 func (c *countedConn) CloseWrite() error { return utils.CloseWrite(c.Conn) }
@@ -184,6 +195,8 @@ type ProbeRoute struct {
 	Parent     transport.Options
 	// Reverse HTTP serves its configured origins immediately.
 	InitiallyHealthy bool
+	// DisableHealthCheck marks all upstreams alive and skips background probes.
+	DisableHealthCheck bool
 	// ProxyProtocol selects the -P URL parser for HTTP, SOCKS and SPS.
 	// Raw TCP forwarders also allow port zero for mirrored listeners.
 	ProxyProtocol string
@@ -216,7 +229,7 @@ func NewWithProbe(addrs []string, method Method, hashByTarget, onlyHA bool, retr
 			w = 1
 		}
 		u := &Upstream{Addr: host, Weight: w}
-		if probe.InitiallyHealthy {
+		if probe.InitiallyHealthy || probe.DisableHealthCheck {
 			u.SetAlive(true)
 		}
 		ups = append(ups, u)
@@ -242,7 +255,7 @@ func NewWithProbe(addrs []string, method Method, hashByTarget, onlyHA bool, retr
 	if probe.InitiallyHealthy {
 		b.rrIdx = -1 // Reverse HTTP begins with the first configured origin.
 	}
-	if len(ups) < 2 {
+	if len(ups) < 2 || probe.DisableHealthCheck {
 		close(b.stopped)
 	} else {
 		go b.healthCheck()
@@ -350,6 +363,8 @@ func (b *Balancer) pick(clientAddr, targetAddr string) *Upstream {
 		return node
 	case Weight:
 		return minByInt64(b.upstreams, func(u *Upstream) int64 { return u.Conns() / int64(u.Weight) })
+	case Batch:
+		return b.pickBatch()
 	default: // roundrobin
 		idx, node := b.nextAlive((b.rrIdx + 1) % len(b.upstreams))
 		if node != nil {
@@ -367,6 +382,64 @@ func (b *Balancer) nextAlive(index int) (int, *Upstream) {
 		index = (index + 1) % len(b.upstreams)
 	}
 	return -1, nil
+}
+
+func (b *Balancer) pickBatch() *Upstream {
+	if len(b.upstreams) == 0 {
+		return nil
+	}
+	candidates := make([]*Upstream, 0, len(b.upstreams))
+	for _, u := range b.upstreams {
+		if u.IsAlive() {
+			candidates = append(candidates, u)
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = b.upstreams
+	}
+	type batchResult struct {
+		upstream *Upstream
+		elapsed  time.Duration
+		err      error
+	}
+	probeCtx, cancel := context.WithTimeout(b.ctx, b.timeout)
+	defer cancel()
+	results := make(chan batchResult, len(candidates))
+	var listener string
+	if len(b.probe.Listeners) > 0 {
+		listener = b.probe.Listeners[0]
+	}
+	for _, u := range candidates {
+		go func(u *Upstream) {
+			probe := b.probe
+			addr := healthCheckAddr(u.Addr)
+			if probe.ProxyProtocol != "" {
+				ep, err := utils.ParseUpstreamEndpoint(u.Addr, probe.ProxyProtocol)
+				if err != nil {
+					results <- batchResult{upstream: u, err: err}
+					return
+				}
+				probe.Parent = probe.Parent.WithUpstream(ep)
+			}
+			start := time.Now()
+			err := probe.check(probeCtx, addr, listener, b.timeout)
+			results <- batchResult{upstream: u, elapsed: time.Since(start), err: err}
+		}(u)
+	}
+	for range len(candidates) {
+		res := <-results
+		if res.err == nil {
+			cancel()
+			res.upstream.Observe(res.elapsed, true)
+			return res.upstream
+		}
+	}
+	for _, u := range b.upstreams {
+		if u.IsAlive() {
+			return u
+		}
+	}
+	return b.upstreams[0]
 }
 
 func (b *Balancer) healthCheck() {
@@ -486,9 +559,11 @@ func (p ProbeRoute) check(ctx context.Context, addr, listener string, timeout ti
 	if p.Jumper != nil {
 		conn, err = utils.DialJumper(ctx, addr, p.Jumper, timeout, source, p.Resolver)
 	} else {
-		addr, err = p.Resolver.ResolveAddrFrom(ctx, addr, source)
-		if err != nil {
-			return err
+		if p.Resolver != nil {
+			addr, err = p.Resolver.ResolveAddrFrom(ctx, addr, source)
+			if err != nil {
+				return err
+			}
 		}
 		switch p.Network {
 		case "tcp":
